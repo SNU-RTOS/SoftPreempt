@@ -38,6 +38,13 @@
 #include "image_utils.hpp"
 #include "include/enums_and_structs.hpp"
 #include "logging.hpp"
+#include "htp_module.hpp"
+
+/* Set true when SOFTPREEMPT_HTP_INTEGRATION=1; activates HTP module. */
+static bool g_htp_integration = false;
+/* HTP starvation parameters (read from env alongside GPU starvation). */
+static uint64_t g_htp_starvation_wait_ns = 500ULL * 1000000; /* 500 ms */
+static uint32_t g_htp_starvation_boost    = 10;
 
 /* === Variable Naming Conventions === */
 /*
@@ -75,7 +82,34 @@ std::unordered_map<cl_kernel, uint32_t> kernel_to_execution_count_map;
 
 // Variables for priority arbitration
 constexpr uint32_t PRIORITY_LEVELS = 256; // We support between 0 - 100 but we define 256 for implementation ease
-std::unordered_map<pid_t, uint32_t> pid_to_priority_map; // Map from process ID to priority level
+
+/* Shared cross-device PID → priority table.
+ * Written by GPU request handlers and HTP client threads; always hold
+ * g_pid_table_mtx.  Declared extern in htp_module.hpp. */
+std::unordered_map<pid_t, int32_t> g_pid_priority_table;
+std::mutex                          g_pid_table_mtx;
+
+/* Helper accessors (no-lock versions for internal GPU-only use under existing
+ * single-threaded request handler; use locking variants when called from
+ * htp_module.cpp or the starvation thread). */
+static inline int32_t pid_prio_get(pid_t pid) {
+    std::lock_guard<std::mutex> lk(g_pid_table_mtx);
+    auto it = g_pid_priority_table.find(pid);
+    return (it != g_pid_priority_table.end()) ? it->second : 0;
+}
+static inline void pid_prio_set(pid_t pid, int32_t p) {
+    std::lock_guard<std::mutex> lk(g_pid_table_mtx);
+    g_pid_priority_table[pid] = p;
+}
+static inline void pid_prio_erase(pid_t pid) {
+    std::lock_guard<std::mutex> lk(g_pid_table_mtx);
+    g_pid_priority_table.erase(pid);
+}
+
+/* Legacy alias kept so existing GPU-only read sites stay compilable. */
+static inline uint32_t pid_to_priority(pid_t pid) {
+    return (uint32_t)std::max(0, (int)pid_prio_get(pid));
+}
 static std::atomic<uint64_t> top_bitmap = 0; // bitmap for the top-level priorities
 static std::atomic<uint64_t> priority_bitmap[(PRIORITY_LEVELS + 63) / 64] = {}; // bitmap for the priority levels
 static std::array<PriorityKernelQueue<KernelRequestInfo, 2048>, PRIORITY_LEVELS> priority_kernel_queue;
@@ -427,7 +461,7 @@ void handle_clCreateContext(int client_fd) {
     read(client_fd, &_device_rid_handle, sizeof(_device_rid_handle));
     read(client_fd, &priority, sizeof(priority));
 
-    pid_to_priority_map[pid] = priority;
+    pid_prio_set(pid, (int32_t)priority);
 
     using _clCreateContextFn = cl_context (*)(const cl_context_properties*,
                                              cl_uint,
@@ -680,7 +714,7 @@ void handle_clEnqueueWriteBuffer(int client_fd) {
     }
     
     // Create and enqueue the command
-    uint32_t prio = (pid_to_priority_map.count(pid) ? pid_to_priority_map[pid] : 0);
+    uint32_t prio = pid_to_priority(pid);
     KernelRequestInfo kernel_request_info{};
     kernel_request_info.type = TYPE_WRITE_BUFFER;
     kernel_request_info.client_fd = client_fd;
@@ -767,9 +801,7 @@ void handle_clEnqueueNDRangeKernel(int client_fd) {
         }
 
         // Enqueue kernel into the priority kernel queue
-        uint32_t prio = pid_to_priority_map.count(info->pid)
-                        ? pid_to_priority_map[info->pid]
-                        : 0;
+        uint32_t prio = pid_to_priority(info->pid);
 
         KernelRequestInfo kernel_request_info;
         kernel_request_info.type = TYPE_NDRANGE_KERNEL;
@@ -804,7 +836,7 @@ void handle_clEnqueueReadBuffer(int client_fd){
 
     cl_command_queue _cl_q = _cl_command_queue; 
     cl_mem _cl_buf = mem_rid_to_cl_map[buffer_rid];
-    uint32_t prio = (pid_to_priority_map.count(pid) ? pid_to_priority_map[pid] : 0);
+    uint32_t prio = pid_to_priority(pid);
 
     if(!_cl_q||!_cl_buf) { 
         cl_int st=CL_INVALID_VALUE;
@@ -1216,6 +1248,10 @@ void* starvation_check_thread(void*) {
                 starvation_bitmap[idx].fetch_and(~bit, std::memory_order_relaxed);
             }
         }
+
+        /* Unified HTP starvation check — runs in the same thread, no extra thread needed */
+        if (g_htp_integration)
+            htp_collect_and_apply_starving(g_htp_starvation_wait_ns, g_htp_starvation_boost);
     }
     return nullptr;
 }
@@ -1608,6 +1644,26 @@ void receive_request(uint32_t req_type, int client_fd) {
 int main() {
     // init scheduler
     init_scheduler();
+
+    // HTP integration — opt-in via environment variable
+    {
+        const char* v = getenv("SOFTPREEMPT_HTP_INTEGRATION");
+        g_htp_integration = (v && v[0] == '1');
+        if (g_htp_integration) {
+            const char* wv = getenv("HTP_STARVATION_MAX_WAIT_MS");
+            if (wv) g_htp_starvation_wait_ns = (uint64_t)atoll(wv) * 1000000ULL;
+            const char* bv = getenv("HTP_STARVATION_BOOST");
+            if (bv) g_htp_starvation_boost = (uint32_t)atoi(bv);
+            if (!start_htp_module()) {
+                fprintf(stderr, "[UNIFIED] WARNING: HTP module failed to start\n");
+                g_htp_integration = false;
+            } else {
+                fprintf(stderr, "[UNIFIED] HTP module started (wait=%llums boost=%u)\n",
+                        (unsigned long long)(g_htp_starvation_wait_ns / 1000000),
+                        g_htp_starvation_boost);
+            }
+        }
+    }
 
     // Starvation prevention — opt-in via environment variable
     {
