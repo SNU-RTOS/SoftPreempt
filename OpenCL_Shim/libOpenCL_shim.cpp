@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <linux/memfd.h>
+#include <mutex>
 #include <queue>
 #include <sched.h>
 #include <sys/socket.h>
@@ -31,6 +32,14 @@
 constexpr size_t MAX_KERNEL_BATCH_SIZE = 8;
 std::unordered_map<cl_command_queue, std::vector<KernelEnqueueInfo>> kernel_requests_in_batch; // command queue to kernel request info vector map
 std::unordered_map<cl_kernel, std::vector<KernelArg>> arg_map; // kernel to argument vector map, for passing kernel arguments
+
+// A single persistent connection to the kernel scheduler is reused for every OpenCL call
+// instead of opening/closing a new UNIX socket per call, which used to dominate per-call
+// latency. The mutex is recursive because send_kernel_execution_requests() (which also
+// takes it) can be called from within clEnqueueReadBuffer/clFlush/clFinish while they
+// already hold the lock.
+int g_persistent_sock = -1;
+std::recursive_mutex g_sock_mutex;
 
 typedef void* FuncPtr;
 struct FunctionEntry {
@@ -171,12 +180,26 @@ static inline int* connect_to_kernel_scheduler_ptr() {
     return new int(sock);
 }
 
+// Returns the single persistent connection to the kernel scheduler, connecting lazily
+// on first use. Caller must hold g_sock_mutex for the duration of the request/response
+// it issues on the returned fd. Returns -1 on failure.
+static inline int get_persistent_socket() {
+    if (g_persistent_sock >= 0) return g_persistent_sock;
+    g_persistent_sock = connect_to_kernel_scheduler_int();
+    if (g_persistent_sock == CL_OUT_OF_HOST_MEMORY) g_persistent_sock = -1;
+    return g_persistent_sock;
+}
+
 /* === End of Inline Functions === */
 
 /* === Helper Functions === */
 
 // Helper function to send batch of kernel execution requests
+// Callers may already hold g_sock_mutex (e.g. clFlush/clFinish/clEnqueueReadBuffer), so
+// this also locks it; the mutex is recursive to allow that.
 cl_int send_kernel_execution_requests(cl_command_queue queue) {
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+
     auto it = kernel_requests_in_batch.find(queue);
     if (it == kernel_requests_in_batch.end() || it->second.empty()) {
         return CL_SUCCESS;
@@ -216,11 +239,11 @@ cl_int send_kernel_execution_requests(cl_command_queue queue) {
         ptr += copy.num_args * sizeof(KernelArg);
     }
 
-    // === Step 3: Connect and send ===
-    int sock = connect_to_kernel_scheduler_int();
+    // === Step 3: Send over the persistent connection ===
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_ENQUEUE_NDRANGE_KERNEL;
-    write(sock, &req_type, sizeof(req_type));
+    writen(sock, &req_type, sizeof(req_type));
 
     ShmHeader hdr{SHM_TYPE_KERNEL, 0, static_cast<uint32_t>(total_size), static_cast<uint32_t>(total_kernels)};
     send_fd_with_hdr(sock, shm_fd, hdr);
@@ -229,8 +252,7 @@ cl_int send_kernel_execution_requests(cl_command_queue queue) {
     close(shm_fd);
 
     cl_int status;
-    read(sock, &status, sizeof(status));
-    close(sock);
+    readn(sock, &status, sizeof(status));
 
     // === Step 4: Cleanup ===
     kernel_requests_in_batch[queue].clear();
@@ -258,6 +280,15 @@ void on_shim_load() {
     LOG_INFO("[SHIM] libOpenCL_shim.so loaded!\n");
 }
 
+// The function is called when the library is unloaded / the process exits
+__attribute__((destructor))
+void on_shim_unload() {
+    if (g_persistent_sock >= 0) {
+        close(g_persistent_sock);
+        g_persistent_sock = -1;
+    }
+}
+
 void* clGetExtensionFunctionAddress(const char* func_name) {
     if (!func_name) {
         LOG_ERROR("[SHIM] clGetExtensionFunctionAddress called with NULL func_name");
@@ -283,20 +314,20 @@ void* clGetExtensionFunctionAddressForPlatform(cl_platform_id platform, const ch
 }
 
 cl_int clGetPlatformIDs(cl_uint num_entries, cl_platform_id *platforms, cl_uint *num_platforms) {
-    int sock = connect_to_kernel_scheduler_int();
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_GET_PLATFORM_IDS;
-    write(sock, &req_type, sizeof(req_type));
+    writen(sock, &req_type, sizeof(req_type));
 
     cl_int status;
     cl_uint count;
-    read(sock, &status, sizeof(status));
-    read(sock, &count, sizeof(count));
-    
+    readn(sock, &status, sizeof(status));
+    readn(sock, &count, sizeof(count));
+
     if (num_platforms) *num_platforms = count;
     if (platforms) platforms[0] = reinterpret_cast<cl_platform_id>(PLATFORM_RESOURCE_ID);
 
-    close(sock);
     return status;
 }
 
@@ -307,28 +338,28 @@ cl_int clGetPlatformInfo(cl_platform_id platform,
                          size_t* param_value_size_ret) {
     if (platform != reinterpret_cast<cl_platform_id>(PLATFORM_RESOURCE_ID)) return CL_INVALID_PLATFORM;
 
-    int sock = connect_to_kernel_scheduler_int();
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_GET_PLATFORM_INFO;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &param_name, sizeof(param_name));
-    write(sock, &param_value_size, sizeof(param_value_size));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &param_name, sizeof(param_name));
+    writen(sock, &param_value_size, sizeof(param_value_size));
 
     uint32_t has_param_value = (param_value != nullptr);
-    write(sock, &has_param_value, sizeof(has_param_value));
+    writen(sock, &has_param_value, sizeof(has_param_value));
 
     cl_int status;
     size_t actual_size = 0;
-    read(sock, &status, sizeof(status));
-    read(sock, &actual_size, sizeof(actual_size));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &actual_size, sizeof(actual_size));
 
     if (param_value && actual_size > 0) {
-        read(sock, param_value, actual_size);
+        readn(sock, param_value, actual_size);
     }
 
     if (param_value_size_ret) *param_value_size_ret = actual_size;
 
-    close(sock);
     return status;
 }
 
@@ -340,22 +371,22 @@ cl_int clGetDeviceIDs(cl_platform_id platform, cl_device_type device_type,
         return CL_INVALID_VALUE;
     }
 
-    int sock = connect_to_kernel_scheduler_int();
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_GET_DEVICE_IDS;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &device_type, sizeof(device_type));
-    write(sock, &num_entries, sizeof(num_entries));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &device_type, sizeof(device_type));
+    writen(sock, &num_entries, sizeof(num_entries));
 
     cl_int status;
     cl_uint count;
-    read(sock, &status, sizeof(status));
-    read(sock, &count, sizeof(count));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &count, sizeof(count));
 
     if (num_devices) *num_devices = count;
     if (devices && count > 0) devices[0] = reinterpret_cast<cl_device_id>(DEVICE_RESOURCE_ID);
 
-    close(sock);
     return status;
 }
 
@@ -366,25 +397,25 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name,
         return CL_INVALID_DEVICE;
     }
 
-    int sock = connect_to_kernel_scheduler_int();
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_GET_DEVICE_INFO;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &param_name, sizeof(param_name));
-    write(sock, &param_value_size, sizeof(param_value_size));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &param_name, sizeof(param_name));
+    writen(sock, &param_value_size, sizeof(param_value_size));
 
     cl_int status;
     size_t actual_size = 0;
-    read(sock, &status, sizeof(status));
-    read(sock, &actual_size, sizeof(actual_size));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &actual_size, sizeof(actual_size));
 
     if (param_value && actual_size > 0) {
-        read(sock, param_value, actual_size);
+        readn(sock, param_value, actual_size);
     }
 
     if (param_value_size_ret) *param_value_size_ret = actual_size;
 
-    close(sock);
     return status;
 }
 
@@ -394,14 +425,11 @@ cl_context clCreateContext(const cl_context_properties *properties,
     void (*pfn_notify)(const char *, const void *, size_t, void *),
     void *user_data,
     cl_int *errcode_ret) {
-    
-    int* sock_ptr = connect_to_kernel_scheduler_ptr();
-    int sock;
-    if (!sock_ptr) {
+
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
+    if (sock < 0) {
         return nullptr;
-    } else {
-        sock = *sock_ptr;
-        delete sock_ptr;  // Clean up the pointer after use
     }
 
     // Retreiving scheduling policy and priority
@@ -436,17 +464,15 @@ cl_context clCreateContext(const cl_context_properties *properties,
 
     uint32_t req_type = REQ_CREATE_CONTEXT;
     pid_t pid = getpid();
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &pid, sizeof(pid));
-    write(sock, &num_devices, sizeof(num_devices));
-    write(sock, &devices[0], sizeof(devices[0])); // only one device for now
-    write(sock, &priority, sizeof(priority)); 
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &pid, sizeof(pid));
+    writen(sock, &num_devices, sizeof(num_devices));
+    writen(sock, &devices[0], sizeof(devices[0])); // only one device for now
+    writen(sock, &priority, sizeof(priority)); 
 
     cl_int status;
     ResourceId context_rid = reinterpret_cast<uint64_t>(CONTEXT_RESOURCE_ID);
-    read(sock, &status, sizeof(status));
-
-    close(sock);
+    readn(sock, &status, sizeof(status));
 
     if (errcode_ret) *errcode_ret = status;
     return (cl_context)context_rid;
@@ -458,20 +484,16 @@ cl_program clCreateProgramWithSource(cl_context context,
     const size_t* lengths,
     cl_int* errcode_ret) {
 
-    int* sock_ptr = connect_to_kernel_scheduler_ptr();
-    int sock;
-    if (!sock_ptr) {
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
+    if (sock < 0) {
         return nullptr;
-    } else {
-        sock = *sock_ptr;
-        delete sock_ptr;  // Clean up the pointer after use
     }
 
-
     uint32_t req_type = REQ_CREATE_PROGRAM_WITH_SOURCE;
-    write(sock, &req_type, sizeof(req_type));
+    writen(sock, &req_type, sizeof(req_type));
 
-    write(sock, &count, sizeof(count));
+    writen(sock, &count, sizeof(count));
 
     size_t total_size = 0;
     for (cl_uint i = 0; i < count; ++i)
@@ -495,10 +517,8 @@ cl_program clCreateProgramWithSource(cl_context context,
 
     cl_int status;
     ResourceId program_rid;
-    read(sock, &status, sizeof(status));
-    read(sock, &program_rid, sizeof(program_rid));
-
-    close(sock);
+    readn(sock, &status, sizeof(status));
+    readn(sock, &program_rid, sizeof(program_rid));
 
     if (errcode_ret) *errcode_ret = status;
     return (cl_program)program_rid;
@@ -511,54 +531,50 @@ cl_int clBuildProgram(cl_program program,
     void (*pfn_notify)(cl_program, void*),
     void* user_data) {
 
-    int sock = connect_to_kernel_scheduler_int();
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_BUILD_PROGRAM;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &program, sizeof(program));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &program, sizeof(program));
 
     uint32_t has_options = (options != nullptr);
-    write(sock, &has_options, sizeof(has_options));
+    writen(sock, &has_options, sizeof(has_options));
     if (has_options) {
         uint32_t options_len = strlen(options);
-        write(sock, &options_len, sizeof(options_len));
-        write(sock, options, options_len);
+        writen(sock, &options_len, sizeof(options_len));
+        writen(sock, options, options_len);
     }
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
 
-    close(sock);
     return status;
 }
 
 cl_kernel clCreateKernel(cl_program program,
     const char* kernel_name,
     cl_int* errcode_ret) {
-    
-    int* sock_ptr = connect_to_kernel_scheduler_ptr();
-    int sock;
-    if (!sock_ptr) {
+
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
+    if (sock < 0) {
         return nullptr;
-    } else {
-        sock = *sock_ptr;
-        delete sock_ptr;  // Clean up the pointer after use
     }
 
     uint32_t req_type = REQ_CREATE_KERNEL;
     cl_uint name_len = std::strlen(kernel_name);
 
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &program, sizeof(program));
-    write(sock, &name_len, sizeof(name_len));
-    write(sock, kernel_name, name_len);
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &program, sizeof(program));
+    writen(sock, &name_len, sizeof(name_len));
+    writen(sock, kernel_name, name_len);
 
     cl_int status;
     ResourceId kernel_rid;
-    read(sock, &status, sizeof(status));
-    read(sock, &kernel_rid, sizeof(kernel_rid));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &kernel_rid, sizeof(kernel_rid));
 
-    close(sock);
     if (errcode_ret) *errcode_ret = status;
     return (cl_kernel)kernel_rid;
 }
@@ -569,30 +585,27 @@ cl_mem clCreateBuffer(cl_context context,
     void* host_ptr,
     cl_int* errcode_ret) {
 
-    int* sock_ptr = connect_to_kernel_scheduler_ptr();
-    int sock;
-    if (!sock_ptr) {
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
+    if (sock < 0) {
         return nullptr;
-    } else {
-        sock = *sock_ptr;
-        delete sock_ptr;  // Clean up the pointer after use
     }
 
     // decide whether we need shared memory
     bool need_shm = (host_ptr && (flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)));
     uint32_t req = REQ_CREATE_BUFFER;
-    write(sock, &req, sizeof(req));          // existing request id
+    writen(sock, &req, sizeof(req));          // existing request id
 
-    write(sock, &flags, sizeof(flags));
-    write(sock, &size, sizeof(size));
+    writen(sock, &flags, sizeof(flags));
+    writen(sock, &size, sizeof(size));
     
     if(!need_shm) {
         /* Allocates only buffer space, just send metadata */
         uint32_t no_shm = 0;
-        write(sock, &no_shm, sizeof(no_shm));
+        writen(sock, &no_shm, sizeof(no_shm));
     } else {
         uint32_t no_shm = 1;
-        write(sock, &no_shm, sizeof(no_shm));
+        writen(sock, &no_shm, sizeof(no_shm));
         // 1. create memfd and copy data if COPY_HOST_PTR
         void* map; int fd = create_memfd("ocl_buf", size, &map);
         if (flags & CL_MEM_COPY_HOST_PTR) memcpy(map, host_ptr, size);
@@ -607,12 +620,11 @@ cl_mem clCreateBuffer(cl_context context,
 
     cl_int status;
     ResourceId buffer_rid;
-    read(sock, &status, sizeof(status));
-    read(sock, &buffer_rid, sizeof(buffer_rid));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &buffer_rid, sizeof(buffer_rid));
 
-    close(sock);
     if (errcode_ret) *errcode_ret = status;
-    
+
     return (cl_mem)buffer_rid;
 }
 
@@ -658,22 +670,19 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context context,
     const cl_queue_properties* properties,
     cl_int* errcode_ret) {
 
-    int* sock_ptr = connect_to_kernel_scheduler_ptr();
-    int sock;
-    if (!sock_ptr) {
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
+    if (sock < 0) {
         return nullptr;
-    } else {
-        sock = *sock_ptr;
-        delete sock_ptr;  // Clean up the pointer after use
     }
 
     uint32_t req_type = REQ_CREATE_COMMAND_QUEUE_WITH_PROPERTIES;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &context, sizeof(context));
-    write(sock, &device, sizeof(device));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &context, sizeof(context));
+    writen(sock, &device, sizeof(device));
 
     uint32_t has_properties = (properties != nullptr);
-    write(sock, &has_properties, sizeof(has_properties));
+    writen(sock, &has_properties, sizeof(has_properties));
 
     if (has_properties) {
         std::vector<cl_queue_properties> props_vec;
@@ -684,16 +693,15 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context context,
         props_vec.push_back(0); // terminator
 
         uint32_t props_count = props_vec.size();
-        write(sock, &props_count, sizeof(props_count));
-        write(sock, props_vec.data(), sizeof(cl_queue_properties) * props_count);
+        writen(sock, &props_count, sizeof(props_count));
+        writen(sock, props_vec.data(), sizeof(cl_queue_properties) * props_count);
     }
 
     cl_int status;
     ResourceId cmd_queue_rid;
-    read(sock, &status, sizeof(status));
-    read(sock, &cmd_queue_rid, sizeof(cmd_queue_rid));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &cmd_queue_rid, sizeof(cmd_queue_rid));
 
-    close(sock);
     if (errcode_ret) *errcode_ret = status;
     return (cl_command_queue)cmd_queue_rid;
 }
@@ -723,18 +731,19 @@ cl_int clEnqueueWriteBuffer(cl_command_queue queue,
     const cl_event* event_wait_list,
     cl_event* event) {
     
-    int sock = connect_to_kernel_scheduler_int();
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_ENQUEUE_WRITE_BUFFER;
-    write(sock, &req_type, sizeof(req_type));
+    writen(sock, &req_type, sizeof(req_type));
     pid_t pid = getpid();
-    write(sock, &pid, sizeof(pid));
-    write(sock, &queue, sizeof(queue));
-    write(sock, &buffer, sizeof(buffer));
-    write(sock, &blocking_write, sizeof(blocking_write));
-    write(sock, &offset, sizeof(offset));
-    write(sock, &size, sizeof(size));
-    
+    writen(sock, &pid, sizeof(pid));
+    writen(sock, &queue, sizeof(queue));
+    writen(sock, &buffer, sizeof(buffer));
+    writen(sock, &blocking_write, sizeof(blocking_write));
+    writen(sock, &offset, sizeof(offset));
+    writen(sock, &size, sizeof(size));
+
     void* map;
     int fd = create_memfd("ocl_write", size, &map);
     memcpy(map, ptr, size);
@@ -746,9 +755,8 @@ cl_int clEnqueueWriteBuffer(cl_command_queue queue,
     close(fd);
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
 
-    close(sock);
     return status;
 }
 
@@ -794,19 +802,20 @@ cl_int clEnqueueReadBuffer(cl_command_queue queue,
     const cl_event* event_wait_list,
     cl_event* event) {
 
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
     cl_int send_request_status = send_kernel_execution_requests(queue);
 
-    int sock = connect_to_kernel_scheduler_int();
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_ENQUEUE_READ_BUFFER;
-    write(sock, &req_type, sizeof(req_type));
+    writen(sock, &req_type, sizeof(req_type));
     pid_t pid = getpid();
-    write(sock, &pid, sizeof(pid));
-    write(sock, &queue, sizeof(queue));
-    write(sock, &buffer, sizeof(buffer));
-    write(sock, &blocking_read, sizeof(blocking_read));
-    write(sock, &offset, sizeof(offset));
-    write(sock, &size, sizeof(size));
+    writen(sock, &pid, sizeof(pid));
+    writen(sock, &queue, sizeof(queue));
+    writen(sock, &buffer, sizeof(buffer));
+    writen(sock, &blocking_read, sizeof(blocking_read));
+    writen(sock, &offset, sizeof(offset));
+    writen(sock, &size, sizeof(size));
 
     void* map;
     int fd = create_memfd("ocl_read", size, &map);
@@ -819,7 +828,7 @@ cl_int clEnqueueReadBuffer(cl_command_queue queue,
     // close(fd); // for debugging, we can check if the fd is closed properly
 
     cl_int status = CL_SUCCESS;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
 
     if (status == CL_SUCCESS) {
         // Re-open and copy back, not required since we did not close fd
@@ -847,21 +856,21 @@ cl_int clGetSupportedImageFormats(cl_context context,
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_GET_SUPPORTED_IMAGE_FORMATS;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &flags, sizeof(flags));
-    write(sock, &image_type, sizeof(image_type));
-    write(sock, &num_entries, sizeof(num_entries));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &flags, sizeof(flags));
+    writen(sock, &image_type, sizeof(image_type));
+    writen(sock, &num_entries, sizeof(num_entries));
 
     cl_int status;
     cl_uint count;
-    read(sock, &status, sizeof(status));
-    read(sock, &count, sizeof(count));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &count, sizeof(count));
 
     if (num_image_formats) *num_image_formats = count;
 
     if (count > 0) {
         std::vector<cl_image_format> tmp(count);
-        read(sock, tmp.data(), sizeof(cl_image_format) * count);
+        readn(sock, tmp.data(), sizeof(cl_image_format) * count);
 
         if (image_formats && num_entries > 0) {
             size_t copy_count = std::min((size_t)count, (size_t)num_entries);
@@ -885,18 +894,18 @@ cl_int clGetKernelWorkGroupInfo(cl_kernel kernel,
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_GET_KERNEL_WORK_GROUP_INFO;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &kernel, sizeof(kernel));
-    write(sock, &param_name, sizeof(param_name));
-    write(sock, &param_value_size, sizeof(param_value_size));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &kernel, sizeof(kernel));
+    writen(sock, &param_name, sizeof(param_name));
+    writen(sock, &param_value_size, sizeof(param_value_size));
 
     cl_int status;
     size_t actual_size = 0;
-    read(sock, &status, sizeof(status));
-    read(sock, &actual_size, sizeof(actual_size));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &actual_size, sizeof(actual_size));
 
     if (param_value && actual_size > 0) {
-        read(sock, param_value, actual_size);
+        readn(sock, param_value, actual_size);
     }
 
     if (param_value_size_ret) *param_value_size_ret = actual_size;
@@ -922,31 +931,31 @@ cl_mem clCreateImage(cl_context context,
     }
 
     uint32_t req_type = REQ_CREATE_IMAGE;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &flags, sizeof(flags));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &flags, sizeof(flags));
 
     // format
     uint32_t has_format = (image_format != nullptr);
-    write(sock, &has_format, sizeof(has_format));
+    writen(sock, &has_format, sizeof(has_format));
     if (has_format) {
-        write(sock, image_format, sizeof(cl_image_format));
+        writen(sock, image_format, sizeof(cl_image_format));
     }
 
     // desc
     uint32_t has_desc = (image_desc != nullptr);
-    write(sock, &has_desc, sizeof(has_desc));
+    writen(sock, &has_desc, sizeof(has_desc));
     if (has_desc) {
-        write(sock, image_desc, sizeof(cl_image_desc));
+        writen(sock, image_desc, sizeof(cl_image_desc));
     }
 
     // host_ptr
     bool need_shm = (host_ptr && (flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)));
     if (!need_shm) {
         uint32_t no_shm = 0;
-        write(sock, &no_shm, sizeof(no_shm));
+        writen(sock, &no_shm, sizeof(no_shm));
     } else {
         uint32_t no_shm = 1;
-        write(sock, &no_shm, sizeof(no_shm));
+        writen(sock, &no_shm, sizeof(no_shm));
         size_t host_size = calculate_image_size(image_format, image_desc);
         void* map; int fd = create_memfd("ocl_img", host_size, &map);
         if (flags & CL_MEM_COPY_HOST_PTR) memcpy(map, host_ptr, host_size);
@@ -959,8 +968,8 @@ cl_mem clCreateImage(cl_context context,
 
     cl_int status;
     ResourceId image_rid;
-    read(sock, &status, sizeof(status));
-    read(sock, &image_rid, sizeof(image_rid));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &image_rid, sizeof(image_rid));
 
     close(sock);
     if (errcode_ret) { *errcode_ret = status; } 
@@ -984,16 +993,16 @@ cl_mem clCreateSubBuffer(cl_mem buffer,
     }
 
     uint32_t req_type = REQ_CREATE_SUBBUFFER;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &buffer, sizeof(buffer));
-    write(sock, &flags, sizeof(flags));
-    write(sock, &create_type, sizeof(create_type));
-    write(sock, create_info, sizeof(cl_buffer_region));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &buffer, sizeof(buffer));
+    writen(sock, &flags, sizeof(flags));
+    writen(sock, &create_type, sizeof(create_type));
+    writen(sock, create_info, sizeof(cl_buffer_region));
 
     cl_int status;
     ResourceId sub_buffer_rid;
-    read(sock, &status, sizeof(status));
-    read(sock, &sub_buffer_rid, sizeof(sub_buffer_rid));
+    readn(sock, &status, sizeof(status));
+    readn(sock, &sub_buffer_rid, sizeof(sub_buffer_rid));
 
     close(sock);
     if (errcode_ret) *errcode_ret = status;
@@ -1004,11 +1013,11 @@ cl_int clReleaseMemObject(cl_mem memobj) {
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_RELEASE_MEM_OBJECT;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &memobj, sizeof(memobj));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &memobj, sizeof(memobj));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
     close(sock);
     return status;
 }
@@ -1017,11 +1026,11 @@ cl_int clReleaseKernel(cl_kernel kernel) {
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_RELEASE_KERNEL;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &kernel, sizeof(kernel));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &kernel, sizeof(kernel));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
     close(sock);
     return status;
 }
@@ -1030,11 +1039,11 @@ cl_int clReleaseProgram(cl_program program) {
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_RELEASE_PROGRAM;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &program, sizeof(program));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &program, sizeof(program));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
     close(sock);
     return status;
 }
@@ -1043,11 +1052,11 @@ cl_int clReleaseCommandQueue(cl_command_queue command_queue) {
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_RELEASE_COMMAND_QUEUE;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &command_queue, sizeof(command_queue));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &command_queue, sizeof(command_queue));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
     close(sock);
     return status;
 }
@@ -1062,45 +1071,45 @@ cl_int clRetainProgram(cl_program program) {
     int sock = connect_to_kernel_scheduler_int();
 
     uint32_t req_type = REQ_RETAIN_PROGRAM;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &program, sizeof(program));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &program, sizeof(program));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
+    readn(sock, &status, sizeof(status));
     close(sock);
     return status;
 }
 
 cl_int clFlush(cl_command_queue command_queue) {
 
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
     cl_int send_request_status = send_kernel_execution_requests(command_queue);
 
-    int sock = connect_to_kernel_scheduler_int();
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_FLUSH;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &command_queue, sizeof(command_queue));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &command_queue, sizeof(command_queue));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
-    close(sock);
+    readn(sock, &status, sizeof(status));
 
     return (send_request_status != CL_SUCCESS) ? send_request_status : status;
 }
 
 cl_int clFinish(cl_command_queue command_queue) {
 
+    std::lock_guard<std::recursive_mutex> lock(g_sock_mutex);
     cl_int send_request_status = send_kernel_execution_requests(command_queue);
 
-    int sock = connect_to_kernel_scheduler_int();
+    int sock = get_persistent_socket();
 
     uint32_t req_type = REQ_FINISH;
-    write(sock, &req_type, sizeof(req_type));
-    write(sock, &command_queue, sizeof(command_queue));
+    writen(sock, &req_type, sizeof(req_type));
+    writen(sock, &command_queue, sizeof(command_queue));
 
     cl_int status;
-    read(sock, &status, sizeof(status));
-    close(sock);
+    readn(sock, &status, sizeof(status));
 
     return (send_request_status != CL_SUCCESS) ? send_request_status : status;
 }

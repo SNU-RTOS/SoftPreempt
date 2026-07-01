@@ -3,3 +3,4 @@ bin/
 *.txt
 *.log
 *.png
+benchmark/dnn_workload

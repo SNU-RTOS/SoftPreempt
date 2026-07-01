@@ -9,8 +9,40 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #define SOCKET_PATH "/tmp/opencl_scheduler.sock"
+
+// read()/write() on a socket may transfer fewer bytes than requested even for small
+// buffers. That was harmless when every OpenCL call got its own short-lived socket (a
+// short read/write only ever corrupted that one call before the fd was discarded), but
+// with a persistent connection reused for the life of the process, a single partial
+// transfer permanently desyncs every request/response parsed afterwards on that
+// connection. These loop until the full count is transferred (or a real error/EOF).
+inline ssize_t readn(int fd, void* buf, size_t count) {
+    size_t total = 0;
+    char* p = static_cast<char*>(buf);
+    while (total < count) {
+        ssize_t r = read(fd, p + total, count - total);
+        if (r < 0) return r;
+        if (r == 0) break; // EOF
+        total += static_cast<size_t>(r);
+    }
+    return static_cast<ssize_t>(total);
+}
+
+inline ssize_t writen(int fd, const void* buf, size_t count) {
+    size_t total = 0;
+    const char* p = static_cast<const char*>(buf);
+    while (total < count) {
+        ssize_t w = write(fd, p + total, count - total);
+        if (w < 0) return w;
+        if (w == 0) break;
+        total += static_cast<size_t>(w);
+    }
+    return static_cast<ssize_t>(total);
+}
 typedef uint64_t ResourceId;
 #define PLATFORM_RESOURCE_ID ((ResourceId)0xdead1000)
 #define DEVICE_RESOURCE_ID ((ResourceId)0xdead2000)

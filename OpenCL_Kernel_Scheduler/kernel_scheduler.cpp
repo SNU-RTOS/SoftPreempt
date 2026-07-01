@@ -86,6 +86,14 @@ std::unordered_map<ResourceId, std::mutex> clFinish_mutexes;
 // eventfd for waking up the kernel scheduling thread
 int wake_fd = -1;
 
+// Serializes all calls into the vendor OpenCL driver. Requests now arrive on persistent
+// per-process connections, each served by its own thread, so multiple client-facing
+// handler functions can run concurrently with each other and with kernel_scheduling_thread;
+// the vendor driver was never exercised with that much concurrency before and a tight
+// dispatch loop on one thread was observed to starve other threads' vendor calls for a
+// very long time without this lock.
+std::mutex g_vendor_mutex;
+
 /* === End of Global Variables === */
 
 /* === Inline Functions === */
@@ -184,6 +192,23 @@ inline void push_kernel_request(uint32_t prio, cl_command_queue _cl_q, KernelReq
         if (eventfd_write(wake_fd, one) < 0) {
             perror("eventfd_write");
         }
+    }
+}
+
+// Sleeps for up to `micros` microseconds, but wakes up early as soon as a kernel more
+// urgent than `current_prio` is enqueued, instead of blindly sleeping out the whole
+// budget. This is what actually determines how fast a newly-arrived high-priority
+// kernel gets its turn once the scheduler has decided to pace/back off dispatch of a
+// lower-priority one; get_highest_priority()/priority_bitmap are already lock-free
+// atomics safe to read from this thread without extra synchronization.
+constexpr uint64_t PREEMPT_POLL_INTERVAL_US = 50;
+inline void preemptible_sleep(uint64_t micros, uint32_t current_prio) {
+    uint64_t slept = 0;
+    while (slept < micros) {
+        uint64_t chunk = std::min<uint64_t>(PREEMPT_POLL_INTERVAL_US, micros - slept);
+        std::this_thread::sleep_for(std::chrono::microseconds(chunk));
+        slept += chunk;
+        if (get_highest_priority() > current_prio) return;
     }
 }
 
@@ -293,9 +318,10 @@ void init_scheduler() {
 * when a request is received from the user process.
 */
 void handle_clGetPlatformIDs(int client_fd) {
+    std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
 
     auto clGetPlatformIDsFn = (cl_int (*)(cl_uint, cl_platform_id*, cl_uint*)) load_vendor_func("clGetPlatformIDs");
-    
+
     cl_platform_id platforms[4] = {};
     cl_uint num_platforms = 0;
     cl_int status = clGetPlatformIDsFn(4, platforms, &num_platforms);
@@ -306,33 +332,34 @@ void handle_clGetPlatformIDs(int client_fd) {
         LOG_INFO("[SCHEDULER] _cl_platform = " << _cl_platform);
     }
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &num_platforms, sizeof(num_platforms));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &num_platforms, sizeof(num_platforms));
 }
 
 void handle_clGetPlatformInfo(int client_fd) {
     cl_platform_info param_name;
     size_t param_value_size;
 
-    read(client_fd, &param_name, sizeof(param_name));
-    read(client_fd, &param_value_size, sizeof(param_value_size));
+    readn(client_fd, &param_name, sizeof(param_name));
+    readn(client_fd, &param_value_size, sizeof(param_value_size));
 
     uint32_t has_param_value = 0;
-    read(client_fd, &has_param_value, sizeof(has_param_value));
+    readn(client_fd, &has_param_value, sizeof(has_param_value));
 
     char buffer[512] = {};
     void* param_value_ptr = has_param_value ? buffer : nullptr;
     size_t actual_size = 0;
 
+    std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
     auto clGetPlatformInfoFn = (cl_int (*)(cl_platform_id, cl_platform_info, size_t, void*, size_t*)) load_vendor_func("clGetPlatformInfo");
 
     cl_int status = clGetPlatformInfoFn(_cl_platform, param_name, param_value_size, param_value_ptr, &actual_size);
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &actual_size, sizeof(actual_size));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &actual_size, sizeof(actual_size));
 
     if (status == CL_SUCCESS && has_param_value && actual_size > 0) {
-        write(client_fd, buffer, actual_size);
+        writen(client_fd, buffer, actual_size);
     }
 }
 
@@ -340,9 +367,10 @@ void handle_clGetPlatformInfo(int client_fd) {
 void handle_clGetDeviceIDs(int client_fd) {
     cl_device_type device_type;
     cl_uint num_entries;
-    read(client_fd, &device_type, sizeof(device_type));
-    read(client_fd, &num_entries, sizeof(num_entries));
+    readn(client_fd, &device_type, sizeof(device_type));
+    readn(client_fd, &num_entries, sizeof(num_entries));
 
+    std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
     auto clGetDeviceIDsFn = (cl_int (*)(cl_platform_id, cl_device_type, cl_uint, cl_device_id*, cl_uint*)) load_vendor_func("clGetDeviceIDs");
 
     cl_device_id devices[4] = {};
@@ -350,16 +378,17 @@ void handle_clGetDeviceIDs(int client_fd) {
 
     cl_int status = clGetDeviceIDsFn(_cl_platform, device_type, num_entries, (num_entries > 0 ? devices : nullptr), &count);
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &count, sizeof(count));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &count, sizeof(count));
 }
 
 void handle_clGetDeviceInfo(int client_fd) {
     cl_device_info param_name;
     size_t param_value_size;
-    read(client_fd, &param_name, sizeof(param_name));
-    read(client_fd, &param_value_size, sizeof(param_value_size));
+    readn(client_fd, &param_name, sizeof(param_name));
+    readn(client_fd, &param_value_size, sizeof(param_value_size));
 
+    std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
     auto clGetDeviceInfoFn = (cl_int (*)(cl_device_id, cl_device_info, size_t, void*, size_t*)) load_vendor_func("clGetDeviceInfo");
 
     char buffer[512] = {};
@@ -367,10 +396,10 @@ void handle_clGetDeviceInfo(int client_fd) {
 
     cl_int status = clGetDeviceInfoFn(_cl_device, param_name, sizeof(buffer), buffer, &actual_size);
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &actual_size, sizeof(actual_size));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &actual_size, sizeof(actual_size));
     if (actual_size > 0) {
-        write(client_fd, buffer, actual_size);
+        writen(client_fd, buffer, actual_size);
     }
 }
 
@@ -379,10 +408,10 @@ void handle_clCreateContext(int client_fd) {
     cl_uint num_devices;
     ResourceId _device_rid_handle;
     uint32_t priority = 256;
-    read(client_fd, &pid, sizeof(pid));
-    read(client_fd, &num_devices, sizeof(num_devices));
-    read(client_fd, &_device_rid_handle, sizeof(_device_rid_handle));
-    read(client_fd, &priority, sizeof(priority));
+    readn(client_fd, &pid, sizeof(pid));
+    readn(client_fd, &num_devices, sizeof(num_devices));
+    readn(client_fd, &_device_rid_handle, sizeof(_device_rid_handle));
+    readn(client_fd, &priority, sizeof(priority));
 
     pid_to_priority_map[pid] = priority;
 
@@ -397,13 +426,13 @@ void handle_clCreateContext(int client_fd) {
 
     cl_int status = CL_SUCCESS;
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 void handle_clCreateProgramWithSource(int client_fd) {
     cl_uint count;
 
-    read(client_fd, &count, sizeof(count));
+    readn(client_fd, &count, sizeof(count));
 
     ShmHeader hdr{};
     int shm_fd = -1;
@@ -411,8 +440,8 @@ void handle_clCreateProgramWithSource(int client_fd) {
     if (!ok || shm_fd < 0 || hdr.size == 0) {
         cl_int fail = CL_INVALID_VALUE;
         ResourceId dummy = 0;
-        write(client_fd, &fail, sizeof(fail));
-        write(client_fd, &dummy, sizeof(dummy));
+        writen(client_fd, &fail, sizeof(fail));
+        writen(client_fd, &dummy, sizeof(dummy));
         return;
     }
 
@@ -426,10 +455,13 @@ void handle_clCreateProgramWithSource(int client_fd) {
         lengths.push_back(chunk_size);
     }
 
-    auto clCreateProgramWithSourceFn = (cl_program (*)(cl_context, cl_uint, const char**, const size_t*, cl_int*)) load_vendor_func("clCreateProgramWithSource");
-
     cl_int status = CL_SUCCESS;
-    cl_program _cl_program = clCreateProgramWithSourceFn(_cl_context, count, strings.data(), lengths.data(), &status);
+    cl_program _cl_program;
+    {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+        auto clCreateProgramWithSourceFn = (cl_program (*)(cl_context, cl_uint, const char**, const size_t*, cl_int*)) load_vendor_func("clCreateProgramWithSource");
+        _cl_program = clCreateProgramWithSourceFn(_cl_context, count, strings.data(), lengths.data(), &status);
+    }
 
     munmap(src_map, hdr.size);
     close(shm_fd);
@@ -443,23 +475,23 @@ void handle_clCreateProgramWithSource(int client_fd) {
         LOG_ERROR("[SCHEDULER] clCreateProgramWithSource failed, status = " << status);
     }
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &program_rid, sizeof(program_rid));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &program_rid, sizeof(program_rid));
 }
 
 void handle_clBuildProgram(int client_fd) {
     ResourceId program_rid;
-    read(client_fd, &program_rid, sizeof(program_rid));
+    readn(client_fd, &program_rid, sizeof(program_rid));
 
     uint32_t has_options = 0;
-    read(client_fd, &has_options, sizeof(has_options));
+    readn(client_fd, &has_options, sizeof(has_options));
 
     std::string options_str;
     if (has_options) {
         uint32_t options_len = 0;
-        read(client_fd, &options_len, sizeof(options_len));
+        readn(client_fd, &options_len, sizeof(options_len));
         options_str.resize(options_len);
-        read(client_fd, options_str.data(), options_len);
+        readn(client_fd, options_str.data(), options_len);
     }
 
     cl_program _cl_program = nullptr;
@@ -472,6 +504,7 @@ void handle_clBuildProgram(int client_fd) {
 
     cl_int status = CL_INVALID_PROGRAM;
     if (found) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clBuildProgramFn = (cl_int (*)(cl_program, cl_uint, const cl_device_id*, const char*, void (*)(cl_program, void*), void*)) load_vendor_func("clBuildProgram");
 
         const char* options_cstr = (has_options ? options_str.c_str() : nullptr);
@@ -481,17 +514,17 @@ void handle_clBuildProgram(int client_fd) {
         LOG_ERROR("[SCHEDULER] Failed to locate program for build: " << program_rid);
     }
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 void handle_clCreateKernel(int client_fd) {
     ResourceId program_rid;
     cl_uint name_len;
-    read(client_fd, &program_rid, sizeof(program_rid));
-    read(client_fd, &name_len, sizeof(name_len));
+    readn(client_fd, &program_rid, sizeof(program_rid));
+    readn(client_fd, &name_len, sizeof(name_len));
 
     std::vector<char> name_buf(name_len + 1, '\0');
-    read(client_fd, name_buf.data(), name_len);
+    readn(client_fd, name_buf.data(), name_len);
     std::string kernel_name(name_buf.data(), name_len);
 
     cl_program _cl_program = program_rid_to_cl_map[program_rid];
@@ -499,6 +532,7 @@ void handle_clCreateKernel(int client_fd) {
     cl_kernel _cl_kernel = nullptr;
     cl_int status = CL_INVALID_PROGRAM;
     if (_cl_program) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clCreateKernelFn = (cl_kernel (*)(cl_program, const char*, cl_int*)) load_vendor_func("clCreateKernel");
 
         _cl_kernel = clCreateKernelFn(_cl_program, kernel_name.c_str(), &status);
@@ -514,17 +548,17 @@ void handle_clCreateKernel(int client_fd) {
             kernel_to_execution_time_map[_cl_kernel] = 0.0; // Initialize execution time
             kernel_to_execution_count_map[_cl_kernel] = 0; // Initialize execution count
 
-            write(client_fd, &status, sizeof(status));
-            write(client_fd, &kernel_rid, sizeof(kernel_rid));
+            writen(client_fd, &status, sizeof(status));
+            writen(client_fd, &kernel_rid, sizeof(kernel_rid));
             return;
         }
     }
 
     // Failure management
     LOG_ERROR("[SCHEDULER] Failed to create kernel '" << kernel_name << "'.");
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
     ResourceId null_handle = 0;
-    write(client_fd, &null_handle, sizeof(null_handle));
+    writen(client_fd, &null_handle, sizeof(null_handle));
 }
 
 void handle_clCreateBuffer(int client_fd) {
@@ -532,9 +566,9 @@ void handle_clCreateBuffer(int client_fd) {
     size_t size;
     uint32_t no_shm;
 
-    read(client_fd, &flags, sizeof(flags));
-    read(client_fd, &size, sizeof(size));
-    read(client_fd, &no_shm, sizeof(no_shm));
+    readn(client_fd, &flags, sizeof(flags));
+    readn(client_fd, &size, sizeof(size));
+    readn(client_fd, &no_shm, sizeof(no_shm));
 
     ShmHeader hdr{}; int shm_fd = -1;
     bool got_shm;
@@ -557,9 +591,11 @@ void handle_clCreateBuffer(int client_fd) {
     cl_mem _cl_mem = nullptr;
     ResourceId buffer_rid = 0;
 
-    auto clCreateBufferFn = (cl_mem (*)(cl_context, cl_mem_flags, size_t, void*, cl_int*)) load_vendor_func("clCreateBuffer");
-
-    _cl_mem = clCreateBufferFn(_cl_context, flags, size, host_ptr, &status);
+    {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+        auto clCreateBufferFn = (cl_mem (*)(cl_context, cl_mem_flags, size_t, void*, cl_int*)) load_vendor_func("clCreateBuffer");
+        _cl_mem = clCreateBufferFn(_cl_context, flags, size, host_ptr, &status);
+    }
 
     if (status == CL_SUCCESS) {
         buffer_rid = create_resource_id(RESOURCE_TYPE_MEM_OBJECT, mem_rid_counter++);
@@ -568,8 +604,8 @@ void handle_clCreateBuffer(int client_fd) {
         LOG_ERROR("[SCHEDULER] clCreateBuffer failed, status = " << status);
     }
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &buffer_rid, sizeof(buffer_rid));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &buffer_rid, sizeof(buffer_rid));
 }
 
 // Never called
@@ -580,18 +616,18 @@ void handle_clCreateCommandQueueWithProperties(int client_fd) {
     ResourceId device_rid;
     uint32_t has_properties;
 
-    read(client_fd, &context_rid, sizeof(context_rid));
-    read(client_fd, &device_rid, sizeof(device_rid));
-    read(client_fd, &has_properties, sizeof(has_properties));
+    readn(client_fd, &context_rid, sizeof(context_rid));
+    readn(client_fd, &device_rid, sizeof(device_rid));
+    readn(client_fd, &has_properties, sizeof(has_properties));
 
     std::vector<cl_queue_properties> props;
     if (has_properties) {
         uint32_t props_count = 0;
-        read(client_fd, &props_count, sizeof(props_count));
+        readn(client_fd, &props_count, sizeof(props_count));
 
         props.resize(props_count);
         if (props_count > 0) {
-            read(client_fd, props.data(), sizeof(cl_queue_properties) * props_count);
+            readn(client_fd, props.data(), sizeof(cl_queue_properties) * props_count);
         }
     } else {
         LOG_ERROR("[SCHEDULER] No properties received (has_properties == 0)");
@@ -608,8 +644,8 @@ void handle_clCreateCommandQueueWithProperties(int client_fd) {
     cl_command_queue _cl_queue = nullptr;
     remaining_kernel_request_per_proc[cmd_queue_rid] = 0;
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
 }
 
 void handle_clEnqueueWriteBuffer(int client_fd) {
@@ -617,12 +653,12 @@ void handle_clEnqueueWriteBuffer(int client_fd) {
     cl_bool blocking_write;
     size_t offset, size;
     pid_t pid;
-    read(client_fd, &pid, sizeof(pid));
-    read(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid)); // not needed
-    read(client_fd, &buffer_rid, sizeof(buffer_rid));
-    read(client_fd, &blocking_write, sizeof(blocking_write));
-    read(client_fd, &offset, sizeof(offset));
-    read(client_fd, &size, sizeof(size));
+    readn(client_fd, &pid, sizeof(pid));
+    readn(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid)); // not needed
+    readn(client_fd, &buffer_rid, sizeof(buffer_rid));
+    readn(client_fd, &blocking_write, sizeof(blocking_write));
+    readn(client_fd, &offset, sizeof(offset));
+    readn(client_fd, &size, sizeof(size));
 
     // Receive data through shared memory
     ShmHeader hdr{};
@@ -632,7 +668,7 @@ void handle_clEnqueueWriteBuffer(int client_fd) {
     if (!got_shm || shm_fd < 0) {
         LOG_ERROR("[SCHEDULER] Failed to receive shared memory for WriteBuffer");
         cl_int status = CL_INVALID_VALUE;
-        write(client_fd, &status, sizeof(status));
+        writen(client_fd, &status, sizeof(status));
         return;
     }
     
@@ -653,7 +689,7 @@ void handle_clEnqueueWriteBuffer(int client_fd) {
     remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid]++;
 
     cl_int status = CL_SUCCESS;
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 void handle_clEnqueueNDRangeKernel(int client_fd) {
@@ -670,13 +706,13 @@ void handle_clEnqueueNDRangeKernel(int client_fd) {
     if (!ok || shm_fd < 0 || hdr.size < sizeof(KernelEnqueueInfo)) {
         LOG_ERROR("[SCHEDULER] Invalid or missing SHM for NDRangeKernel");
         cl_int status = CL_INVALID_VALUE;
-        write(client_fd, &status, sizeof(status));
+        writen(client_fd, &status, sizeof(status));
         return;
     }
 
     // Respond immediately to unblock client
     cl_int status = CL_SUCCESS;
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 
     void* map = mmap(nullptr, hdr.size, PROT_READ, MAP_SHARED, shm_fd, 0);
     char* ptr = reinterpret_cast<char*>(map);
@@ -696,30 +732,33 @@ void handle_clEnqueueNDRangeKernel(int client_fd) {
         KernelArg* arg_list = reinterpret_cast<KernelArg*>(ptr);
         ptr += sizeof(KernelArg) * info->num_args;
 
-        for (uint32_t j = 0; j < info->num_args; ++j) {
-            auto& arg = arg_list[j];
-            cl_int arg_status = CL_SUCCESS;
+        {
+            std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+            for (uint32_t j = 0; j < info->num_args; ++j) {
+                auto& arg = arg_list[j];
+                cl_int arg_status = CL_SUCCESS;
 
-            // Create a safe local copy of the arg value
-            unsigned char safe_copy[sizeof(arg.value)] = {};
-            memcpy(safe_copy, arg.value, arg.size);
+                // Create a safe local copy of the arg value
+                unsigned char safe_copy[sizeof(arg.value)] = {};
+                memcpy(safe_copy, arg.value, arg.size);
 
-            if (arg.size == sizeof(ResourceId)) {
-                ResourceId maybe = *reinterpret_cast<ResourceId*>(arg.value);
-                auto it = mem_rid_to_cl_map.find(maybe);
-                if (it != mem_rid_to_cl_map.end()) {
-                    cl_mem _cl_mem = it->second;
-                    arg_status = clSetKernelArgFn(_cl_kernel, arg.index, arg.size, &_cl_mem);
+                if (arg.size == sizeof(ResourceId)) {
+                    ResourceId maybe = *reinterpret_cast<ResourceId*>(arg.value);
+                    auto it = mem_rid_to_cl_map.find(maybe);
+                    if (it != mem_rid_to_cl_map.end()) {
+                        cl_mem _cl_mem = it->second;
+                        arg_status = clSetKernelArgFn(_cl_kernel, arg.index, arg.size, &_cl_mem);
+                    } else {
+                        arg_status = clSetKernelArgFn(_cl_kernel, arg.index, arg.size, safe_copy);
+                    }
                 } else {
                     arg_status = clSetKernelArgFn(_cl_kernel, arg.index, arg.size, safe_copy);
                 }
-            } else {
-                arg_status = clSetKernelArgFn(_cl_kernel, arg.index, arg.size, safe_copy);
-            }
 
-            if (arg_status != CL_SUCCESS) {
-                LOG_ERROR("[SCHEDULER] clSetKernelArg failed on arg " << arg.index
-                          << ", status = " << arg_status);
+                if (arg_status != CL_SUCCESS) {
+                    LOG_ERROR("[SCHEDULER] clSetKernelArg failed on arg " << arg.index
+                              << ", status = " << arg_status);
+                }
             }
         }
 
@@ -752,12 +791,12 @@ void handle_clEnqueueReadBuffer(int client_fd){
     cl_bool blocking; 
     size_t offset, size;
     pid_t pid;
-    read(client_fd,&pid,sizeof(pid));
-    read(client_fd,&cmd_queue_rid,sizeof(cmd_queue_rid));
-    read(client_fd,&buffer_rid,sizeof(buffer_rid));
-    read(client_fd,&blocking,sizeof(blocking));
-    read(client_fd,&offset,sizeof(offset));
-    read(client_fd,&size,sizeof(size));
+    readn(client_fd,&pid,sizeof(pid));
+    readn(client_fd,&cmd_queue_rid,sizeof(cmd_queue_rid));
+    readn(client_fd,&buffer_rid,sizeof(buffer_rid));
+    readn(client_fd,&blocking,sizeof(blocking));
+    readn(client_fd,&offset,sizeof(offset));
+    readn(client_fd,&size,sizeof(size));
 
     cl_command_queue _cl_q = _cl_command_queue; 
     cl_mem _cl_buf = mem_rid_to_cl_map[buffer_rid];
@@ -765,7 +804,7 @@ void handle_clEnqueueReadBuffer(int client_fd){
 
     if(!_cl_q||!_cl_buf) { 
         cl_int st=CL_INVALID_VALUE;
-        write(client_fd,&st,sizeof(st));
+        writen(client_fd,&st,sizeof(st));
         close(client_fd); return; 
     }
 
@@ -790,24 +829,25 @@ void handle_clGetSupportedImageFormats(int client_fd) {
     cl_mem_object_type image_type;
     cl_uint num_entries;
 
-    read(client_fd, &flags, sizeof(flags));
-    read(client_fd, &image_type, sizeof(image_type));
-    read(client_fd, &num_entries, sizeof(num_entries));
+    readn(client_fd, &flags, sizeof(flags));
+    readn(client_fd, &image_type, sizeof(image_type));
+    readn(client_fd, &num_entries, sizeof(num_entries));
 
     cl_int status = CL_INVALID_CONTEXT;
 
     if (_cl_context) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clGetSupportedImageFormatsFn = (cl_int (*)(cl_context, cl_mem_flags, cl_mem_object_type, cl_uint, cl_image_format*, cl_uint*)) load_vendor_func("clGetSupportedImageFormats");
 
         std::vector<cl_image_format> formats(num_entries);
         cl_uint count = 0;
         status = clGetSupportedImageFormatsFn(_cl_context, flags, image_type, num_entries, formats.data(), &count);
 
-        write(client_fd, &status, sizeof(status));
-        write(client_fd, &count, sizeof(count));
+        writen(client_fd, &status, sizeof(status));
+        writen(client_fd, &count, sizeof(count));
 
         if (status == CL_SUCCESS && count > 0) {
-            write(client_fd, formats.data(), sizeof(cl_image_format) * count);
+            writen(client_fd, formats.data(), sizeof(cl_image_format) * count);
         }
         return;
     }
@@ -815,8 +855,8 @@ void handle_clGetSupportedImageFormats(int client_fd) {
     // fallback: in case the _cl_context is not set
     LOG_ERROR("[SCHEDULER] Invalid context handle for clGetSupportedImageFormats");
     cl_uint zero = 0;
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &zero, sizeof(zero));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &zero, sizeof(zero));
 }
 
 void handle_clGetKernelWorkGroupInfo(int client_fd) {
@@ -824,9 +864,9 @@ void handle_clGetKernelWorkGroupInfo(int client_fd) {
     cl_kernel_work_group_info param_name;
     size_t param_value_size;
 
-    read(client_fd, &kernel_rid, sizeof(kernel_rid));
-    read(client_fd, &param_name, sizeof(param_name));
-    read(client_fd, &param_value_size, sizeof(param_value_size));
+    readn(client_fd, &kernel_rid, sizeof(kernel_rid));
+    readn(client_fd, &param_name, sizeof(param_name));
+    readn(client_fd, &param_value_size, sizeof(param_value_size));
 
     cl_kernel _cl_kernel = kernel_rid_to_cl_map[kernel_rid]._cl_kernel;
 
@@ -835,6 +875,7 @@ void handle_clGetKernelWorkGroupInfo(int client_fd) {
     char buffer[512] = {};
 
     if (_cl_kernel) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clGetKernelWorkGroupInfoFn = (cl_int (*)(cl_kernel, cl_device_id, cl_kernel_work_group_info, size_t, void*, size_t*)) load_vendor_func("clGetKernelWorkGroupInfo");
 
         status = clGetKernelWorkGroupInfoFn(_cl_kernel, _cl_device, param_name, sizeof(buffer), buffer, &actual_size);
@@ -843,10 +884,10 @@ void handle_clGetKernelWorkGroupInfo(int client_fd) {
         LOG_ERROR("[SCHEDULER] Invalid kernel rid for clGetKernelWorkGroupInfo");
     }
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &actual_size, sizeof(actual_size));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &actual_size, sizeof(actual_size));
     if (status == CL_SUCCESS && actual_size > 0) {
-        write(client_fd, buffer, actual_size);
+        writen(client_fd, buffer, actual_size);
     }
 }
 
@@ -857,20 +898,20 @@ void handle_clCreateImage(int client_fd) {
     uint32_t has_desc = 0;
     cl_image_desc desc;
 
-    read(client_fd, &flags, sizeof(flags));
+    readn(client_fd, &flags, sizeof(flags));
 
-    read(client_fd, &has_format, sizeof(has_format));
+    readn(client_fd, &has_format, sizeof(has_format));
     if (has_format) {
-        read(client_fd, &format, sizeof(format));
+        readn(client_fd, &format, sizeof(format));
     }
 
-    read(client_fd, &has_desc, sizeof(has_desc));
+    readn(client_fd, &has_desc, sizeof(has_desc));
     if (has_desc) {
-        read(client_fd, &desc, sizeof(desc));
+        readn(client_fd, &desc, sizeof(desc));
     }
 
     uint32_t no_shm = 0;
-    read(client_fd, &no_shm, sizeof(no_shm));
+    readn(client_fd, &no_shm, sizeof(no_shm));
 
     ShmHeader hdr{}; 
     int shm_fd = -1;
@@ -904,12 +945,14 @@ void handle_clCreateImage(int client_fd) {
     cl_mem _cl_image = nullptr;
     ResourceId image_rid = 0;
 
-    auto clCreateImageFn = (cl_mem (*)(cl_context, cl_mem_flags, const cl_image_format*, const cl_image_desc*, void*, cl_int*)) load_vendor_func("clCreateImage");
-
     const cl_image_format* format_ptr = has_format ? &format : nullptr;
     const cl_image_desc* desc_ptr = has_desc ? &desc : nullptr;
 
-    _cl_image = clCreateImageFn(_cl_context, flags, format_ptr, desc_ptr, host_ptr, &status);
+    {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+        auto clCreateImageFn = (cl_mem (*)(cl_context, cl_mem_flags, const cl_image_format*, const cl_image_desc*, void*, cl_int*)) load_vendor_func("clCreateImage");
+        _cl_image = clCreateImageFn(_cl_context, flags, format_ptr, desc_ptr, host_ptr, &status);
+    }
 
     if (host_ptr && !(flags & CL_MEM_USE_HOST_PTR)) {
         munmap(host_ptr, hdr.size);
@@ -923,8 +966,8 @@ void handle_clCreateImage(int client_fd) {
         LOG_ERROR("[SCHEDULER] clCreateImage failed: " << status);
     }
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &image_rid, sizeof(image_rid));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &image_rid, sizeof(image_rid));
 }
 
 void handle_clCreateSubBuffer(int client_fd) {
@@ -933,10 +976,10 @@ void handle_clCreateSubBuffer(int client_fd) {
     cl_buffer_create_type create_type;
     cl_buffer_region region;
 
-    read(client_fd, &parent_buffer_rid, sizeof(parent_buffer_rid));
-    read(client_fd, &flags, sizeof(flags));
-    read(client_fd, &create_type, sizeof(create_type));
-    read(client_fd, &region, sizeof(region));
+    readn(client_fd, &parent_buffer_rid, sizeof(parent_buffer_rid));
+    readn(client_fd, &flags, sizeof(flags));
+    readn(client_fd, &create_type, sizeof(create_type));
+    readn(client_fd, &region, sizeof(region));
 
     cl_int status = CL_INVALID_MEM_OBJECT;
     cl_mem _cl_parent_buffer = mem_rid_to_cl_map[parent_buffer_rid];
@@ -944,6 +987,7 @@ void handle_clCreateSubBuffer(int client_fd) {
     ResourceId sub_buffer_rid = 0;
 
     if (_cl_parent_buffer) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clCreateSubBufferFn = (cl_mem (*)(cl_mem, cl_mem_flags, cl_buffer_create_type, const void*, cl_int*)) load_vendor_func("clCreateSubBuffer");
 
         _cl_sub = clCreateSubBufferFn(_cl_parent_buffer, flags, create_type, &region, &status);
@@ -954,18 +998,19 @@ void handle_clCreateSubBuffer(int client_fd) {
         }
     }
 
-    write(client_fd, &status, sizeof(status));
-    write(client_fd, &sub_buffer_rid, sizeof(sub_buffer_rid));
+    writen(client_fd, &status, sizeof(status));
+    writen(client_fd, &sub_buffer_rid, sizeof(sub_buffer_rid));
 }
 
 void handle_clReleaseMemObject(int client_fd) {
     ResourceId mem_rid;
-    read(client_fd, &mem_rid, sizeof(mem_rid));
+    readn(client_fd, &mem_rid, sizeof(mem_rid));
 
     cl_mem _cl_mem = mem_rid_to_cl_map[mem_rid];
     cl_int status = CL_INVALID_MEM_OBJECT;
 
     if (_cl_mem) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clReleaseMemObjectFn = (cl_int (*)(cl_mem)) load_vendor_func("clReleaseMemObject");
         auto clGetMemObjectInfoFn = (cl_int (*)(cl_mem, cl_mem_info, size_t, void*, size_t*)) load_vendor_func("clGetMemObjectInfo");
 
@@ -980,17 +1025,18 @@ void handle_clReleaseMemObject(int client_fd) {
         }
     }
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 void handle_clReleaseKernel(int client_fd) {
     ResourceId kernel_rid;
-    read(client_fd, &kernel_rid, sizeof(kernel_rid));
+    readn(client_fd, &kernel_rid, sizeof(kernel_rid));
 
     cl_kernel _cl_kernel = kernel_rid_to_cl_map[kernel_rid]._cl_kernel;
     cl_int status = CL_INVALID_KERNEL;
 
     if (_cl_kernel) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clReleaseKernelFn = (cl_int (*)(cl_kernel)) load_vendor_func("clReleaseKernel");
         auto clGetKernelInfoFn = (cl_int (*)(cl_kernel, cl_kernel_info, size_t, void*, size_t*)) load_vendor_func("clGetKernelInfo");
 
@@ -1006,17 +1052,18 @@ void handle_clReleaseKernel(int client_fd) {
         }
     }
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 void handle_clReleaseProgram(int client_fd) {
     ResourceId program_rid;
-    read(client_fd, &program_rid, sizeof(program_rid));
+    readn(client_fd, &program_rid, sizeof(program_rid));
 
     cl_program _cl_program = program_rid_to_cl_map[program_rid];
     cl_int status = CL_INVALID_PROGRAM;
 
     if (_cl_program) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clReleaseProgramFn = (cl_int (*)(cl_program)) load_vendor_func("clReleaseProgram");
         auto clGetProgramInfoFn = (cl_int (*)(cl_program, cl_program_info, size_t, void*, size_t*)) load_vendor_func("clGetProgramInfo");
 
@@ -1031,18 +1078,18 @@ void handle_clReleaseProgram(int client_fd) {
         }
     }
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 // Releasing the command queue never happens, unless the OpenCL kernel scheduler is deleted
 void handle_clReleaseCommandQueue(int client_fd) {
     ResourceId cmd_queue_rid;
-    read(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
+    readn(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
 
     cl_command_queue _cl_queue = nullptr;
     cl_int status = CL_SUCCESS;
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 // Same as handle_clReleaseCommandQueue
@@ -1050,39 +1097,51 @@ void handle_clReleaseContext(int client_fd) {
 
     cl_int status = CL_SUCCESS;
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 void handle_clRetainProgram(int client_fd) {
     ResourceId program_rid;
-    read(client_fd, &program_rid, sizeof(program_rid));
+    readn(client_fd, &program_rid, sizeof(program_rid));
 
     cl_program _cl_program = program_rid_to_cl_map[program_rid];
     cl_int status = CL_INVALID_PROGRAM;
 
     if (_cl_program) {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
         auto clRetainProgramFn = (cl_int (*)(cl_program)) load_vendor_func("clRetainProgram");
 
         status = clRetainProgramFn(_cl_program);
     }
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 // handle_clFlush is never invoked since we do not allow a user process flushing the commands
 void handle_clFlush(int client_fd) {
     ResourceId cmd_queue_rid;
-    read(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
+    readn(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
 
     cl_int status = CL_SUCCESS;
 
-    write(client_fd, &status, sizeof(status));
+    writen(client_fd, &status, sizeof(status));
 }
 
 // clFinish is a blocking call, so we create a worker thread to handle it
+struct FinishArgs {
+    int client_fd;
+    ResourceId cmd_queue_rid;
+};
 void* finish_worker_thread(void* arg_ptr);
 void handle_clFinish(int client_fd) {
-    auto* arg = new int(client_fd);
+    // Must read cmd_queue_rid here, synchronously, rather than in the worker thread:
+    // client_fd is a persistent connection that client_connection_thread keeps reading
+    // further requests from as soon as this handler returns, so leaving this read for
+    // another thread to do later would race it for the bytes on the same fd.
+    ResourceId cmd_queue_rid;
+    readn(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
+
+    auto* arg = new FinishArgs{client_fd, cmd_queue_rid};
     pthread_t tid;
     pthread_create(&tid, nullptr, finish_worker_thread, arg);
     pthread_detach(tid);
@@ -1096,19 +1155,22 @@ void handle_clFinish(int client_fd) {
 void CL_CALLBACK kernel_execution_time_update_callback(cl_event event, cl_int exec_status, void* user_data) {
     if (exec_status != CL_COMPLETE) return;
 
-    auto clGetEventProfilingInfoFn = (cl_int (*)(cl_event, cl_profiling_info, size_t, void*, size_t*)) load_vendor_func("clGetEventProfilingInfo");
-    auto clReleaseEventFn = (cl_int (*)(cl_event)) load_vendor_func("clReleaseEvent");
-   
-    cl_kernel kernel = reinterpret_cast<cl_kernel>(user_data);
     cl_ulong start = 0, end = 0;
-    clGetEventProfilingInfoFn(event, CL_PROFILING_COMMAND_START, sizeof(cl_ulong), &start, nullptr);
-    clGetEventProfilingInfoFn(event, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &end, nullptr);
+    {
+        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+        auto clGetEventProfilingInfoFn = (cl_int (*)(cl_event, cl_profiling_info, size_t, void*, size_t*)) load_vendor_func("clGetEventProfilingInfo");
+        auto clReleaseEventFn = (cl_int (*)(cl_event)) load_vendor_func("clReleaseEvent");
+
+        clGetEventProfilingInfoFn(event, CL_PROFILING_COMMAND_START, sizeof(cl_ulong), &start, nullptr);
+        clGetEventProfilingInfoFn(event, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &end, nullptr);
+        clReleaseEventFn(event); // Release the event to avoid memory leaks
+    }
+
+    cl_kernel kernel = reinterpret_cast<cl_kernel>(user_data);
     cl_ulong duration_ns = (end - start);
     cl_ulong& current_avg = kernel_to_execution_time_map[kernel];
     uint32_t& count = kernel_to_execution_count_map[kernel];
     current_avg = (current_avg * count + duration_ns) / (count + 1);
-    
-    clReleaseEventFn(event); // Release the event to avoid memory leaks
 }
 
 /* === End of CL_CALLBACK Functions === */
@@ -1118,11 +1180,10 @@ void CL_CALLBACK kernel_execution_time_update_callback(cl_event event, cl_int ex
 // A thread for handling clFinish per user process
 // Dynamically created when a user process calls clFinish
 void* finish_worker_thread(void* arg_ptr) {
-    int client_fd = *(int*)arg_ptr;
-    delete (int*)arg_ptr;
-
-    ResourceId cmd_queue_rid;
-    read(client_fd, &cmd_queue_rid, sizeof(cmd_queue_rid));
+    FinishArgs* args = (FinishArgs*)arg_ptr;
+    int client_fd = args->client_fd;
+    ResourceId cmd_queue_rid = args->cmd_queue_rid;
+    delete args;
 
     cl_int status = CL_SUCCESS; // if there is no remaining kernels of that process, it will return success
     
@@ -1134,8 +1195,9 @@ void* finish_worker_thread(void* arg_ptr) {
         });
     }
 
-    write(client_fd, &status, sizeof(status));
-    close(client_fd);
+    writen(client_fd, &status, sizeof(status));
+    // client_fd is a persistent per-process connection owned by client_connection_thread;
+    // it stays open for further requests and is closed there once the client disconnects.
 
     return nullptr;
 }
@@ -1181,11 +1243,16 @@ void* kernel_scheduling_thread(void*){
                 clear_priority_bit(sel_prio);
 
             // Enqueue kernel
-            if(kernel_request_info.type==TYPE_NDRANGE_KERNEL){                           
+            if(kernel_request_info.type==TYPE_NDRANGE_KERNEL){
+
+                // Serializes vendor OpenCL calls below; explicitly unlocked around
+                // preemptible_sleep() so other threads' vendor calls (e.g. a different
+                // client's setup/teardown calls) aren't starved while we pace ourselves.
+                std::unique_lock<std::mutex> vendor_lock(g_vendor_mutex);
 
                 // Setting local_size_ptr to handle when the local size passed from OpenCL shim is empty or all zeros
-                const size_t* local_size_ptr = 
-                (kernel_request_info.local_size.empty() || 
+                const size_t* local_size_ptr =
+                (kernel_request_info.local_size.empty() ||
                 std::all_of(kernel_request_info.local_size.begin(), kernel_request_info.local_size.end(), [](size_t x) { return x == 0; }))
                 ? nullptr : kernel_request_info.local_size.data();
 
@@ -1252,12 +1319,14 @@ void* kernel_scheduling_thread(void*){
                             }
                             // Executing the largest kernel in the system
                             cl_int status = clFlushFn(_cl_command_queue);
-                            std::this_thread::sleep_for(std::chrono::microseconds(kernel_time_ns/1000));
-                        } 
+                            vendor_lock.unlock();
+                            preemptible_sleep(kernel_time_ns/1000, sel_prio);
+                        }
                         // Case 1-2: There are kernels being exectued or waiting to be executed
                         else {
                             cl_int status = clFlushFn(_cl_command_queue);
-                            std::this_thread::sleep_for(std::chrono::microseconds(total_queued_kernel_execution_time_ns/1000));
+                            vendor_lock.unlock();
+                            preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                             total_queued_kernel_execution_time_ns = 0; // reset after waiting
                             continue; // continue, since we do not enqueue the current one
                         }
@@ -1310,25 +1379,30 @@ void* kernel_scheduling_thread(void*){
             */
             else if(kernel_request_info.type==TYPE_READ_BUFFER){
                 if(total_queued_kernel_execution_time_ns + 2000000 > MAX_KERNEL_EXECUTION_TIME_NS && total_queued_kernel_execution_time_ns != 0) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(total_queued_kernel_execution_time_ns/1000));
+                    preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                     total_queued_kernel_execution_time_ns = 0; // reset after waiting
                     continue;
                 }
                 
                 void* map = mmap(nullptr, kernel_request_info.size, PROT_READ | PROT_WRITE, MAP_SHARED, kernel_request_info.shm_fd, 0);
-                
-                cl_int status = clEnqueueReadBufferFn(_cl_command_queue,kernel_request_info.buffer,kernel_request_info.blocking,kernel_request_info.offset,kernel_request_info.size,map,0,nullptr,nullptr);
-                
-                if(kernel_request_info.blocking == CL_NON_BLOCKING){
-                    clFinishFn(_cl_command_queue);
+
+                cl_int status;
+                {
+                    std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+                    status = clEnqueueReadBufferFn(_cl_command_queue,kernel_request_info.buffer,kernel_request_info.blocking,kernel_request_info.offset,kernel_request_info.size,map,0,nullptr,nullptr);
+
+                    if(kernel_request_info.blocking == CL_NON_BLOCKING){
+                        clFinishFn(_cl_command_queue);
+                    }
                 }
                 total_queued_kernel_execution_time_ns = 0; // reset after waiting
 
                 if(kernel_request_info.client_fd>=0){
-                    write(kernel_request_info.client_fd,&status,sizeof(status));    
+                    writen(kernel_request_info.client_fd,&status,sizeof(status));
                     munmap(map, kernel_request_info.shm_size);
                     close(kernel_request_info.shm_fd);
-                    close(kernel_request_info.client_fd);
+                    // client_fd is a persistent per-process connection; it is closed by
+                    // client_connection_thread once the client disconnects, not here.
                 }
                 
                 rq.commit_pop();
@@ -1344,7 +1418,7 @@ void* kernel_scheduling_thread(void*){
             }
             else if(kernel_request_info.type==TYPE_WRITE_BUFFER){
                 if(total_queued_kernel_execution_time_ns + 2000000 > MAX_KERNEL_EXECUTION_TIME_NS && total_queued_kernel_execution_time_ns != 0) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(total_queued_kernel_execution_time_ns/1000));
+                    preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                     total_queued_kernel_execution_time_ns = 0; // reset after waiting
                     continue;
                 }
@@ -1354,16 +1428,20 @@ void* kernel_scheduling_thread(void*){
                 if (map == MAP_FAILED) {
                     LOG_ERROR("[SCHEDULER] mmap failed for WriteBuffer");
                     cl_int status = CL_OUT_OF_RESOURCES;
-                    if(kernel_request_info.client_fd >= 0) write(kernel_request_info.client_fd, &status, sizeof(status));
+                    if(kernel_request_info.client_fd >= 0) writen(kernel_request_info.client_fd, &status, sizeof(status));
                     close(kernel_request_info.shm_fd);
-                    if(kernel_request_info.client_fd >= 0) close(kernel_request_info.client_fd);
+                    // client_fd is a persistent per-process connection; do not close it here.
                     continue;
                 }
 
-                cl_int status = clEnqueueWriteBufferFn(_cl_command_queue, kernel_request_info.buffer, kernel_request_info.blocking, kernel_request_info.offset, kernel_request_info.size, map, 0, nullptr, nullptr);
+                cl_int status;
+                {
+                    std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+                    status = clEnqueueWriteBufferFn(_cl_command_queue, kernel_request_info.buffer, kernel_request_info.blocking, kernel_request_info.offset, kernel_request_info.size, map, 0, nullptr, nullptr);
 
-                if (kernel_request_info.blocking == CL_NON_BLOCKING) {
-                    clFinishFn(_cl_command_queue);
+                    if (kernel_request_info.blocking == CL_NON_BLOCKING) {
+                        clFinishFn(_cl_command_queue);
+                    }
                 }
                 total_queued_kernel_execution_time_ns = 0; // reset after waiting
 
@@ -1387,6 +1465,29 @@ void* kernel_scheduling_thread(void*){
         // All queues empty → go back to blocking
         LOG_INFO("[SCHEDULER] All queues drained. Going back to sleep.");
     }
+    return nullptr;
+}
+
+// Forward declaration; defined in the Request Reception Thread section below.
+void receive_request(uint32_t req_type, int client_fd);
+
+// Handles one persistent client connection: the OpenCL shim now keeps a single
+// connection open for the whole lifetime of the client process instead of reconnecting
+// per API call, so this loops reading requests off the same client_fd until the client
+// disconnects, instead of handling exactly one request and closing.
+void* client_connection_thread(void* arg_ptr) {
+    int client_fd = *(int*)arg_ptr;
+    delete (int*)arg_ptr;
+
+    while (true) {
+        uint32_t req_type = 0;
+        ssize_t r = readn(client_fd, &req_type, sizeof(req_type));
+        if (r != (ssize_t)sizeof(req_type)) break; // client disconnected or error
+
+        receive_request(req_type, client_fd);
+    }
+
+    close(client_fd);
     return nullptr;
 }
 
@@ -1518,23 +1619,16 @@ int main() {
     listen(server_fd, 5);
     LOG_INFO("[SCHEDULER] Listening on " << SOCKET_PATH);
 
-    // This while loop acts as the request reception thread
+    // Accepts one connection per client process (the shim holds it open for the
+    // process's lifetime) and hands each off to its own persistent connection thread.
     while (true) {
         int client_fd = accept(server_fd, nullptr, nullptr);
         if (client_fd < 0) continue;
 
-        uint32_t req_type = 0;
-        ssize_t r = read(client_fd, &req_type, sizeof(req_type));
-        if (r == sizeof(req_type)) {
-            receive_request(req_type, client_fd);
-        } else {
-            LOG_ERROR("[SCHEDULER] Failed to read request type.");
-        }
-
-        // We do not close the client_fd for REQ_ENQUEUE_READ_BUFFER and REQ_FINISH
-        // because they are handled in the kernel_scheduling_thread
-        if(req_type != REQ_ENQUEUE_READ_BUFFER && req_type != REQ_FINISH)
-            close(client_fd);
+        auto* arg = new int(client_fd);
+        pthread_t tid;
+        pthread_create(&tid, nullptr, client_connection_thread, arg);
+        pthread_detach(tid);
     }
 
     return 0;
