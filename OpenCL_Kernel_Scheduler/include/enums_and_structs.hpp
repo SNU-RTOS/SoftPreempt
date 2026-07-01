@@ -32,6 +32,10 @@ struct KernelRequestInfo {
     CommandType type;
     ResourceId cmd_queue_rid;
 
+    // Timestamp (CLOCK_MONOTONIC ns) set when the request enters the priority queue.
+    // Used by the starvation-prevention subsystem to detect long-waiting kernels.
+    uint64_t enqueue_time_ns = 0;
+
     // For NDRange kernel
     cl_kernel _cl_kernel = nullptr;
     cl_uint work_dim = 0;

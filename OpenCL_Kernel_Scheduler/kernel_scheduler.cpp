@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <condition_variable>
 #include <dlfcn.h>
@@ -25,6 +26,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +38,13 @@
 #include "image_utils.hpp"
 #include "include/enums_and_structs.hpp"
 #include "logging.hpp"
+#include "htp_module.hpp"
+
+/* Set true when SOFTPREEMPT_HTP_INTEGRATION=1; activates HTP module. */
+static bool g_htp_integration = false;
+/* HTP starvation parameters (read from env alongside GPU starvation). */
+static uint64_t g_htp_starvation_wait_ns = 500ULL * 1000000; /* 500 ms */
+static uint32_t g_htp_starvation_boost    = 10;
 
 /* === Variable Naming Conventions === */
 /*
@@ -73,7 +82,34 @@ std::unordered_map<cl_kernel, uint32_t> kernel_to_execution_count_map;
 
 // Variables for priority arbitration
 constexpr uint32_t PRIORITY_LEVELS = 256; // We support between 0 - 100 but we define 256 for implementation ease
-std::unordered_map<pid_t, uint32_t> pid_to_priority_map; // Map from process ID to priority level
+
+/* Shared cross-device PID → priority table.
+ * Written by GPU request handlers and HTP client threads; always hold
+ * g_pid_table_mtx.  Declared extern in htp_module.hpp. */
+std::unordered_map<pid_t, int32_t> g_pid_priority_table;
+std::mutex                          g_pid_table_mtx;
+
+/* Helper accessors (no-lock versions for internal GPU-only use under existing
+ * single-threaded request handler; use locking variants when called from
+ * htp_module.cpp or the starvation thread). */
+static inline int32_t pid_prio_get(pid_t pid) {
+    std::lock_guard<std::mutex> lk(g_pid_table_mtx);
+    auto it = g_pid_priority_table.find(pid);
+    return (it != g_pid_priority_table.end()) ? it->second : 0;
+}
+static inline void pid_prio_set(pid_t pid, int32_t p) {
+    std::lock_guard<std::mutex> lk(g_pid_table_mtx);
+    g_pid_priority_table[pid] = p;
+}
+static inline void pid_prio_erase(pid_t pid) {
+    std::lock_guard<std::mutex> lk(g_pid_table_mtx);
+    g_pid_priority_table.erase(pid);
+}
+
+/* Legacy alias kept so existing GPU-only read sites stay compilable. */
+static inline uint32_t pid_to_priority(pid_t pid) {
+    return (uint32_t)std::max(0, (int)pid_prio_get(pid));
+}
 static std::atomic<uint64_t> top_bitmap = 0; // bitmap for the top-level priorities
 static std::atomic<uint64_t> priority_bitmap[(PRIORITY_LEVELS + 63) / 64] = {}; // bitmap for the priority levels
 static std::array<PriorityKernelQueue<KernelRequestInfo, 2048>, PRIORITY_LEVELS> priority_kernel_queue;
@@ -93,6 +129,25 @@ int wake_fd = -1;
 // dispatch loop on one thread was observed to starve other threads' vendor calls for a
 // very long time without this lock.
 std::mutex g_vendor_mutex;
+
+/* === Starvation Prevention === */
+// Enabled via SOFTPREEMPT_STARVATION_PREVENTION=1.
+// Each priority level gets a bit set in starvation_bitmap when its oldest
+// queued kernel has been waiting longer than SOFTPREEMPT_STARVATION_WAIT_MS.
+// The scheduler checks this bitmap before executing the highest-priority kernel
+// and yields to a starving lower-priority kernel if one is found.
+// Configurable via:
+//   SOFTPREEMPT_STARVATION_PREVENTION=1   enable (default: off)
+//   SOFTPREEMPT_STARVATION_WAIT_MS=<ms>   wait threshold (default: 50 ms)
+//   SOFTPREEMPT_STARVATION_CHECK_MS=<ms>  check interval (default: 20 ms)
+static bool     g_starvation_enabled  = false;
+static uint64_t g_starvation_wait_ns  = 50ULL * 1000000;   /* 50 ms */
+static uint32_t g_starvation_check_ms = 20;
+static std::atomic<uint64_t> starvation_bitmap[(PRIORITY_LEVELS + 63) / 64] = {};
+
+/* Mutex protecting kernel execution-time/count maps, which are read by the
+ * scheduler thread and written by the GPU profiling callback. */
+static std::mutex g_kernel_time_mutex;
 
 /* === End of Global Variables === */
 
@@ -171,9 +226,31 @@ inline uint32_t get_highest_priority() {
     return idx * 64 + bit;
 }
 
+// Monotonic nanosecond clock
+static inline uint64_t now_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+// Sleep for exactly duration_ns nanoseconds using TIMER_ABSTIME for precision.
+// Unlike sleep_for(), this avoids cumulative drift from repeated relative sleeps.
+static inline void precise_sleep_ns(uint64_t duration_ns) {
+    struct timespec abs_ts{};
+    clock_gettime(CLOCK_MONOTONIC, &abs_ts);
+    abs_ts.tv_nsec += (long)(duration_ns);
+    while (abs_ts.tv_nsec >= 1000000000L) {
+        abs_ts.tv_sec++;
+        abs_ts.tv_nsec -= 1000000000L;
+    }
+    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, nullptr);
+}
+
 // Push a kernel request into the priority kernel queue
 inline void push_kernel_request(uint32_t prio, cl_command_queue _cl_q, KernelRequestInfo&& kernel_request_info) {
     if (prio >= PRIORITY_LEVELS) prio = 0;
+
+    kernel_request_info.enqueue_time_ns = now_ns();
 
     bool was_empty = false;
     bool ok = priority_kernel_queue[prio].push(std::move(kernel_request_info), was_empty);
@@ -201,13 +278,35 @@ inline void push_kernel_request(uint32_t prio, cl_command_queue _cl_q, KernelReq
 // kernel gets its turn once the scheduler has decided to pace/back off dispatch of a
 // lower-priority one; get_highest_priority()/priority_bitmap are already lock-free
 // atomics safe to read from this thread without extra synchronization.
-constexpr uint64_t PREEMPT_POLL_INTERVAL_US = 50;
+// Sleeps in clock_nanosleep(TIMER_ABSTIME) chunks against one fixed deadline (like
+// precise_sleep_ns) so short per-chunk overshoot doesn't accumulate into drift across
+// a long budget, while still checking priority every chunk instead of only at the end.
+constexpr uint64_t PREEMPT_POLL_INTERVAL_NS = 50ULL * 1000; // 50 us
 inline void preemptible_sleep(uint64_t micros, uint32_t current_prio) {
-    uint64_t slept = 0;
-    while (slept < micros) {
-        uint64_t chunk = std::min<uint64_t>(PREEMPT_POLL_INTERVAL_US, micros - slept);
-        std::this_thread::sleep_for(std::chrono::microseconds(chunk));
-        slept += chunk;
+    uint64_t total_ns = micros * 1000ULL;
+    struct timespec deadline{};
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_nsec += (long)total_ns;
+    while (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    while (true) {
+        struct timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t remaining_ns = (int64_t)(deadline.tv_sec - now.tv_sec) * 1000000000LL
+                              + (int64_t)(deadline.tv_nsec - now.tv_nsec);
+        if (remaining_ns <= 0) return;
+
+        struct timespec target = now;
+        target.tv_nsec += (long)std::min<int64_t>(PREEMPT_POLL_INTERVAL_NS, remaining_ns);
+        while (target.tv_nsec >= 1000000000L) {
+            target.tv_sec++;
+            target.tv_nsec -= 1000000000L;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, nullptr);
+
         if (get_highest_priority() > current_prio) return;
     }
 }
@@ -227,7 +326,7 @@ ResourceId create_resource_id(ResourceType type, uint64_t local_id) {
 void* load_vendor_func(const char* name) {
     // just for safety, check if the OpenCL library is loaded
     if (!vendor_opencl_lib) {
-        vendor_opencl_lib = dlopen("/usr/lib/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL); // Change the path to the vendor-provided OpenCL library if needed
+        vendor_opencl_lib = dlopen("/usr/lib/aarch64-linux-gnu/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL); // Change the path to the vendor-provided OpenCL library if needed
         if (!vendor_opencl_lib) {
             LOG_ERROR("[SCHEDULER] dlopen failed: " << dlerror());
             exit(1);
@@ -413,7 +512,7 @@ void handle_clCreateContext(int client_fd) {
     readn(client_fd, &_device_rid_handle, sizeof(_device_rid_handle));
     readn(client_fd, &priority, sizeof(priority));
 
-    pid_to_priority_map[pid] = priority;
+    pid_prio_set(pid, (int32_t)priority);
 
     using _clCreateContextFn = cl_context (*)(const cl_context_properties*,
                                              cl_uint,
@@ -673,7 +772,7 @@ void handle_clEnqueueWriteBuffer(int client_fd) {
     }
     
     // Create and enqueue the command
-    uint32_t prio = (pid_to_priority_map.count(pid) ? pid_to_priority_map[pid] : 0);
+    uint32_t prio = pid_to_priority(pid);
     KernelRequestInfo kernel_request_info{};
     kernel_request_info.type = TYPE_WRITE_BUFFER;
     kernel_request_info.client_fd = client_fd;
@@ -763,9 +862,7 @@ void handle_clEnqueueNDRangeKernel(int client_fd) {
         }
 
         // Enqueue kernel into the priority kernel queue
-        uint32_t prio = pid_to_priority_map.count(info->pid)
-                        ? pid_to_priority_map[info->pid]
-                        : 0;
+        uint32_t prio = pid_to_priority(info->pid);
 
         KernelRequestInfo kernel_request_info;
         kernel_request_info.type = TYPE_NDRANGE_KERNEL;
@@ -800,7 +897,7 @@ void handle_clEnqueueReadBuffer(int client_fd){
 
     cl_command_queue _cl_q = _cl_command_queue; 
     cl_mem _cl_buf = mem_rid_to_cl_map[buffer_rid];
-    uint32_t prio = (pid_to_priority_map.count(pid) ? pid_to_priority_map[pid] : 0);
+    uint32_t prio = pid_to_priority(pid);
 
     if(!_cl_q||!_cl_buf) { 
         cl_int st=CL_INVALID_VALUE;
@@ -1151,10 +1248,12 @@ void handle_clFinish(int client_fd) {
 
 /* === CL_CALLBACK Functions === */
 
-// Callback function for updating kernel execution time
+// Callback function for updating kernel execution time.
+// May be called from a GPU driver thread; g_kernel_time_mutex protects the maps.
 void CL_CALLBACK kernel_execution_time_update_callback(cl_event event, cl_int exec_status, void* user_data) {
     if (exec_status != CL_COMPLETE) return;
 
+    cl_kernel kernel = reinterpret_cast<cl_kernel>(user_data);
     cl_ulong start = 0, end = 0;
     {
         std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
@@ -1166,11 +1265,13 @@ void CL_CALLBACK kernel_execution_time_update_callback(cl_event event, cl_int ex
         clReleaseEventFn(event); // Release the event to avoid memory leaks
     }
 
-    cl_kernel kernel = reinterpret_cast<cl_kernel>(user_data);
     cl_ulong duration_ns = (end - start);
-    cl_ulong& current_avg = kernel_to_execution_time_map[kernel];
-    uint32_t& count = kernel_to_execution_count_map[kernel];
-    current_avg = (current_avg * count + duration_ns) / (count + 1);
+    {
+        std::lock_guard<std::mutex> lk(g_kernel_time_mutex);
+        cl_ulong& current_avg = kernel_to_execution_time_map[kernel];
+        uint32_t& count = kernel_to_execution_count_map[kernel];
+        current_avg = (current_avg * count + duration_ns) / (count + 1);
+    }
 }
 
 /* === End of CL_CALLBACK Functions === */
@@ -1200,6 +1301,64 @@ void* finish_worker_thread(void* arg_ptr) {
     // it stays open for further requests and is closed there once the client disconnects.
 
     return nullptr;
+}
+
+// Starvation Prevention Thread
+// Periodically peeks at the front of each priority queue and sets a bit in
+// starvation_bitmap when the kernel at the head has been waiting longer than
+// g_starvation_wait_ns. The scheduler reads starvation_bitmap before each
+// dispatch decision and yields to a starving lower-priority kernel.
+void* starvation_check_thread(void*) {
+    while (true) {
+        struct timespec ts{ (long)(g_starvation_check_ms / 1000),
+                            (long)((g_starvation_check_ms % 1000) * 1000000L) };
+        nanosleep(&ts, nullptr);
+
+        uint64_t now = now_ns();
+
+        for (uint32_t p = 0; p < PRIORITY_LEVELS; p++) {
+            uint32_t idx = p / 64;
+            uint64_t bit = 1ULL << (p % 64);
+
+            KernelRequestInfo head;
+            if (priority_kernel_queue[p].peek(head)) {
+                if (now - head.enqueue_time_ns > g_starvation_wait_ns) {
+                    starvation_bitmap[idx].fetch_or(bit, std::memory_order_relaxed);
+                } else {
+                    starvation_bitmap[idx].fetch_and(~bit, std::memory_order_relaxed);
+                }
+            } else {
+                starvation_bitmap[idx].fetch_and(~bit, std::memory_order_relaxed);
+            }
+        }
+
+        /* Unified HTP starvation check — runs in the same thread, no extra thread needed */
+        if (g_htp_integration)
+            htp_collect_and_apply_starving(g_htp_starvation_wait_ns, g_htp_starvation_boost);
+    }
+    return nullptr;
+}
+
+// Returns the HIGHEST starving priority below current_sel_prio, or PRIORITY_LEVELS if none.
+// Scans the starvation_bitmap from high to low so the most-deserving starved kernel wins.
+static uint32_t find_starving_priority(uint32_t current_sel_prio) {
+    if (current_sel_prio == 0) return PRIORITY_LEVELS;
+    int top_word = (int)((current_sel_prio - 1) / 64);
+    for (int i = top_word; i >= 0; i--) {
+        uint64_t bits = starvation_bitmap[i].load(std::memory_order_relaxed);
+        // Mask out bits >= current_sel_prio in the top word
+        if ((uint32_t)i == current_sel_prio / 64) {
+            uint32_t bit_in_word = current_sel_prio % 64;
+            bits &= (bit_in_word > 0) ? ((1ULL << bit_in_word) - 1) : 0;
+        }
+        if (bits) {
+            uint32_t msb = 63 - __builtin_clzll(bits);
+            uint32_t p = (uint32_t)i * 64 + msb;
+            if (!priority_kernel_queue[p].empty())
+                return p;
+        }
+    }
+    return PRIORITY_LEVELS;
 }
 
 // Kernel Scheduling Thread
@@ -1233,13 +1392,24 @@ void* kernel_scheduling_thread(void*){
 
             if (sel_prio == PRIORITY_LEVELS) break; // No more work → go back to blocking
 
+            // Starvation prevention: if a lower-priority kernel has been waiting
+            // beyond the threshold, execute it now instead of the highest-priority one.
+            if (g_starvation_enabled) {
+                uint32_t starving = find_starving_priority(sel_prio);
+                if (starving < sel_prio) {
+                    LOG_INFO("[SCHEDULER] Starvation override: serving prio " << starving
+                             << " instead of prio " << sel_prio);
+                    sel_prio = starving;
+                }
+            }
+
             PriorityKernelQueue<KernelRequestInfo>& rq = priority_kernel_queue[sel_prio];
-            if (!rq.peek(kernel_request_info)) {    // rare case: bit set but the priority kernel queue is empty
+            if (!rq.peek(kernel_request_info)) {    // rare: bit set but queue empty
                 clear_priority_bit(sel_prio);
                 continue;
             }
 
-            if (rq.empty())  // if queue drained → clear bit
+            if (rq.empty())
                 clear_priority_bit(sel_prio);
 
             // Enqueue kernel
@@ -1256,15 +1426,23 @@ void* kernel_scheduling_thread(void*){
                 std::all_of(kernel_request_info.local_size.begin(), kernel_request_info.local_size.end(), [](size_t x) { return x == 0; }))
                 ? nullptr : kernel_request_info.local_size.data();
 
-                // Profiling kernel execution time
-                if(kernel_to_execution_time_map[kernel_request_info._cl_kernel] == 0) {
+                // Profiling kernel execution time (first run)
+                cl_ulong cached_time_ns;
+                uint32_t cached_count;
+                {
+                    std::lock_guard<std::mutex> lk(g_kernel_time_mutex);
+                    cached_time_ns = kernel_to_execution_time_map[kernel_request_info._cl_kernel];
+                    cached_count   = kernel_to_execution_count_map[kernel_request_info._cl_kernel];
+                }
+
+                if(cached_time_ns == 0) {
                     cl_event kernel_event;
                     clEnqeueuNDRangeKernelFn(_cl_command_queue,kernel_request_info._cl_kernel,kernel_request_info.work_dim,
                         kernel_request_info.global_offset.data(),
                         kernel_request_info.global_size.data(),
                         local_size_ptr,
                         0,nullptr,&kernel_event);
-                    cl_int status = clFlushFn(_cl_command_queue);
+                    clFlushFn(_cl_command_queue);
                     clWaitForEventsFn(1, &kernel_event);
                     cl_ulong start_time = 0, end_time = 0;
                     cl_ulong time_queued = 0, time_submit = 0;
@@ -1272,70 +1450,72 @@ void* kernel_scheduling_thread(void*){
                     clGetEventProfilingInfoFn(kernel_event, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &end_time, nullptr);
                     clGetEventProfilingInfoFn(kernel_event, CL_PROFILING_COMMAND_QUEUED, sizeof(cl_ulong), &time_queued, nullptr);
                     clGetEventProfilingInfoFn(kernel_event, CL_PROFILING_COMMAND_SUBMIT, sizeof(cl_ulong), &time_submit, nullptr);
-                    cl_ulong kernel_time_ns = (end_time - start_time);
+                    cl_ulong measured_ns = (end_time - start_time);
                     cl_ulong queuing_delay_ns = (time_submit - time_queued);
                     cl_ulong submit_delay_ns = (start_time - time_submit);
-                    kernel_to_execution_time_map[kernel_request_info._cl_kernel] = kernel_time_ns;
+                    {
+                        std::lock_guard<std::mutex> lk(g_kernel_time_mutex);
+                        kernel_to_execution_time_map[kernel_request_info._cl_kernel] = measured_ns;
+                    }
                     clReleaseEventFn(kernel_event);
 
-                    // Update MAX_KERNEL_EXECUTION_TIME_NS if needed
-                    if(kernel_time_ns > MAX_KERNEL_EXECUTION_TIME_NS) {
-                        MAX_KERNEL_EXECUTION_TIME_NS = (kernel_time_ns / 1000000) * 1000000; // round to ms
+                    if(measured_ns > MAX_KERNEL_EXECUTION_TIME_NS) {
+                        MAX_KERNEL_EXECUTION_TIME_NS = (measured_ns / 1000000) * 1000000;
                         LOG_INFO("[SCHEDULER] Updated MAX_KERNEL_EXECUTION_TIME_NS to " << MAX_KERNEL_EXECUTION_TIME_NS / 1000000 << " ms");
                     }
 
-                    LOG_INFO("[SCHEDULER] Kernel " << kernel_request_info._cl_kernel << " execution time: " << kernel_time_ns << " ns"
+                    LOG_INFO("[SCHEDULER] Kernel " << kernel_request_info._cl_kernel << " execution time: " << measured_ns << " ns"
                                 << " (queuing delay: " << queuing_delay_ns << " ns, dispatch delay: " << submit_delay_ns << " ns)");
+                    kernel_time_ns = measured_ns;
                 } else {
-                    kernel_time_ns = kernel_to_execution_time_map[kernel_request_info._cl_kernel];
+                    kernel_time_ns = cached_time_ns;
 
-                    // Before enqueuing a kernel, we check if any higher priority kernel has been enqueued
+                    // Before enqueuing, yield to any newly arrived higher-priority kernel
                     uint32_t sel_prio_next = get_highest_priority();
                     if(sel_prio_next > sel_prio)
                         continue;
-                    
-                    // Case 1: If the total queued kernel execution time exceeds the maximum allowed time
+
+                    // Case 1: Adding this kernel would exceed the preemption time budget
                     if(total_queued_kernel_execution_time_ns + kernel_time_ns > MAX_KERNEL_EXECUTION_TIME_NS) {
-                        // Case 1-1: If there is no kernel being executed nor waiting to be executed, 
-                        // which means that this kernel has a longer execution time than the MAX_KERNEL_EXECUTION_TIME_NS
+                        // Case 1-1: No other kernels are currently in flight
                         if(total_queued_kernel_execution_time_ns == 0){
-                            // Case 1-1-1: Update kernel execution time
-                            if(kernel_to_execution_count_map[kernel_request_info._cl_kernel]%50 == 0) {
+                            if(cached_count % 50 == 0) {
                                 cl_event kernel_update_event;
                                 clEnqeueuNDRangeKernelFn(_cl_command_queue,kernel_request_info._cl_kernel,kernel_request_info.work_dim,
                                     kernel_request_info.global_offset.data(),
                                     kernel_request_info.global_size.data(),
                                     local_size_ptr,
-                                    0,nullptr, &kernel_update_event); //
+                                    0,nullptr, &kernel_update_event);
                                 clSetEventCallbackFn(kernel_update_event, CL_COMPLETE, kernel_execution_time_update_callback, kernel_request_info._cl_kernel);
-                            } 
-                            // Case 1-1-2: Enqueue the kernel and wait
-                            else {
+                            } else {
                                 clEnqeueuNDRangeKernelFn(_cl_command_queue,kernel_request_info._cl_kernel,kernel_request_info.work_dim,
                                     kernel_request_info.global_offset.data(),
                                     kernel_request_info.global_size.data(),
                                     local_size_ptr,
                                     0,nullptr,nullptr);
                             }
-                            // Executing the largest kernel in the system
-                            cl_int status = clFlushFn(_cl_command_queue);
+                            // Executing the largest kernel in the system: it's already been
+                            // submitted above, so we always fall through to the bookkeeping
+                            // below regardless of whether the sleep was cut short - unlike
+                            // Case 1-2, there is nothing left to skip via `continue` here (and
+                            // doing so would leave this already-dispatched request at the head
+                            // of its queue, submitting it to the GPU a second time next loop).
+                            clFlushFn(_cl_command_queue);
                             vendor_lock.unlock();
                             preemptible_sleep(kernel_time_ns/1000, sel_prio);
                         }
-                        // Case 1-2: There are kernels being exectued or waiting to be executed
+                        // Case 1-2: Kernels are in flight; flush and wait for them first
                         else {
-                            cl_int status = clFlushFn(_cl_command_queue);
+                            clFlushFn(_cl_command_queue);
                             vendor_lock.unlock();
                             preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                             total_queued_kernel_execution_time_ns = 0; // reset after waiting
                             continue; // continue, since we do not enqueue the current one
                         }
-                    } 
-                    // Case 2: The total kernel execution time does not exceed the bound
-                    // Enqueue the kernel and dispatch it immediately
+                    }
+                    // Case 2: Within time budget — enqueue immediately
                     else {
-                        // Case 2-1: Update kernel execution time
-                        if(kernel_to_execution_count_map[kernel_request_info._cl_kernel]%50 == 0) { // For updating kernel execution time
+                        if(cached_count % 50 == 0) {
                             cl_event kernel_update_event;
                             clEnqeueuNDRangeKernelFn(_cl_command_queue,kernel_request_info._cl_kernel,kernel_request_info.work_dim,
                                 kernel_request_info.global_offset.data(),
@@ -1343,9 +1523,7 @@ void* kernel_scheduling_thread(void*){
                                 local_size_ptr,
                                 0,nullptr, &kernel_update_event);
                             clSetEventCallbackFn(kernel_update_event, CL_COMPLETE, kernel_execution_time_update_callback, kernel_request_info._cl_kernel);
-                        } 
-                        // Case 2-2: Enqueue the kernel
-                        else {
+                        } else {
                             clEnqeueuNDRangeKernelFn(_cl_command_queue,kernel_request_info._cl_kernel,kernel_request_info.work_dim,
                                 kernel_request_info.global_offset.data(),
                                 kernel_request_info.global_size.data(),
@@ -1353,39 +1531,45 @@ void* kernel_scheduling_thread(void*){
                                 0,nullptr,nullptr);
                         }
                         total_queued_kernel_execution_time_ns += kernel_time_ns;
-                        cl_int status = clFlushFn(_cl_command_queue);
+                        clFlushFn(_cl_command_queue);
                     }
-                } 
-
-                // After enqueuing the kernel, we update the kernel execution count
-                kernel_to_execution_count_map[kernel_request_info._cl_kernel]++;
-                // Now pop the kernel from the priority kernel queue
-                rq.commit_pop();
-                if(rq.empty()) {
-                    clear_priority_bit(sel_prio);
                 }
-                // Wakeup clFinish threads if any exists
+
+                {
+                    std::lock_guard<std::mutex> lk(g_kernel_time_mutex);
+                    kernel_to_execution_count_map[kernel_request_info._cl_kernel]++;
+                }
+                rq.commit_pop();
+                if(rq.empty()) clear_priority_bit(sel_prio);
+
                 remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid]--;
                 if (remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid] == 0) {
                     std::lock_guard<std::mutex> lock(clFinish_mutexes[kernel_request_info.cmd_queue_rid]);
-                    clFinish_cvars[kernel_request_info.cmd_queue_rid].notify_all();  // wake up all clFinish threads
+                    clFinish_cvars[kernel_request_info.cmd_queue_rid].notify_all();
                 }
             }
-            /* 
-            * About read/write buffer commands: 
-            * We also treat read/write buffer as a kernel, since it is a blocking call
-            * With the DNN models we've used, the read/write duration does not exceed 2 ms even under GPU contention
-            * So we fix the read/write time as 2 ms
+            /*
+            * Read/write buffer: treated as a kernel with a 2 ms time budget.
+            * precise_sleep_ns replaces sleep_for for better accuracy.
             */
             else if(kernel_request_info.type==TYPE_READ_BUFFER){
                 if(total_queued_kernel_execution_time_ns + 2000000 > MAX_KERNEL_EXECUTION_TIME_NS && total_queued_kernel_execution_time_ns != 0) {
+<<<<<<< HEAD
                     preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                     total_queued_kernel_execution_time_ns = 0; // reset after waiting
+=======
+                    clFlushFn(_cl_command_queue);
+                    precise_sleep_ns(total_queued_kernel_execution_time_ns);
+                    total_queued_kernel_execution_time_ns = 0;
+                    // Re-check for higher-priority work after sleep
+                    if (get_highest_priority() > sel_prio) continue;
+>>>>>>> origin/latency-opt
                     continue;
                 }
-                
+
                 void* map = mmap(nullptr, kernel_request_info.size, PROT_READ | PROT_WRITE, MAP_SHARED, kernel_request_info.shm_fd, 0);
 
+<<<<<<< HEAD
                 cl_int status;
                 {
                     std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
@@ -1394,37 +1578,52 @@ void* kernel_scheduling_thread(void*){
                     if(kernel_request_info.blocking == CL_NON_BLOCKING){
                         clFinishFn(_cl_command_queue);
                     }
+=======
+                cl_int status = clEnqueueReadBufferFn(_cl_command_queue,kernel_request_info.buffer,kernel_request_info.blocking,kernel_request_info.offset,kernel_request_info.size,map,0,nullptr,nullptr);
+
+                if(kernel_request_info.blocking == CL_NON_BLOCKING){
+                    clFinishFn(_cl_command_queue);
+>>>>>>> origin/latency-opt
                 }
-                total_queued_kernel_execution_time_ns = 0; // reset after waiting
+                total_queued_kernel_execution_time_ns = 0;
 
                 if(kernel_request_info.client_fd>=0){
+<<<<<<< HEAD
                     writen(kernel_request_info.client_fd,&status,sizeof(status));
+=======
+                    write(kernel_request_info.client_fd,&status,sizeof(status));
+>>>>>>> origin/latency-opt
                     munmap(map, kernel_request_info.shm_size);
                     close(kernel_request_info.shm_fd);
                     // client_fd is a persistent per-process connection; it is closed by
                     // client_connection_thread once the client disconnects, not here.
                 }
-                
+
                 rq.commit_pop();
-                if(rq.empty()) {
-                    clear_priority_bit(sel_prio);
-                }
+                if(rq.empty()) clear_priority_bit(sel_prio);
 
                 remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid]--;
                 if (remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid] == 0) {
                     std::lock_guard<std::mutex> lock(clFinish_mutexes[kernel_request_info.cmd_queue_rid]);
-                    clFinish_cvars[kernel_request_info.cmd_queue_rid].notify_all();  // wake up all clFinish threads
+                    clFinish_cvars[kernel_request_info.cmd_queue_rid].notify_all();
                 }
             }
             else if(kernel_request_info.type==TYPE_WRITE_BUFFER){
                 if(total_queued_kernel_execution_time_ns + 2000000 > MAX_KERNEL_EXECUTION_TIME_NS && total_queued_kernel_execution_time_ns != 0) {
+<<<<<<< HEAD
                     preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                     total_queued_kernel_execution_time_ns = 0; // reset after waiting
+=======
+                    clFlushFn(_cl_command_queue);
+                    precise_sleep_ns(total_queued_kernel_execution_time_ns);
+                    total_queued_kernel_execution_time_ns = 0;
+                    if (get_highest_priority() > sel_prio) continue;
+>>>>>>> origin/latency-opt
                     continue;
                 }
 
                 void* map = mmap(nullptr, kernel_request_info.size, PROT_READ | PROT_WRITE, MAP_SHARED, kernel_request_info.shm_fd, 0);
-                
+
                 if (map == MAP_FAILED) {
                     LOG_ERROR("[SCHEDULER] mmap failed for WriteBuffer");
                     cl_int status = CL_OUT_OF_RESOURCES;
@@ -1443,7 +1642,7 @@ void* kernel_scheduling_thread(void*){
                         clFinishFn(_cl_command_queue);
                     }
                 }
-                total_queued_kernel_execution_time_ns = 0; // reset after waiting
+                total_queued_kernel_execution_time_ns = 0;
 
                 if(kernel_request_info.client_fd >= 0) {
                     munmap(map, kernel_request_info.shm_size);
@@ -1451,9 +1650,7 @@ void* kernel_scheduling_thread(void*){
                 }
 
                 rq.commit_pop();
-                if(rq.empty()) {
-                    clear_priority_bit(sel_prio);
-                }
+                if(rq.empty()) clear_priority_bit(sel_prio);
 
                 remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid]--;
                 if (remaining_kernel_request_per_proc[kernel_request_info.cmd_queue_rid] == 0) {
@@ -1587,7 +1784,48 @@ void receive_request(uint32_t req_type, int client_fd) {
 int main() {
     // init scheduler
     init_scheduler();
-    
+
+    // HTP integration — opt-in via environment variable
+    {
+        const char* v = getenv("SOFTPREEMPT_HTP_INTEGRATION");
+        g_htp_integration = (v && v[0] == '1');
+        if (g_htp_integration) {
+            const char* wv = getenv("HTP_STARVATION_MAX_WAIT_MS");
+            if (wv) g_htp_starvation_wait_ns = (uint64_t)atoll(wv) * 1000000ULL;
+            const char* bv = getenv("HTP_STARVATION_BOOST");
+            if (bv) g_htp_starvation_boost = (uint32_t)atoi(bv);
+            if (!start_htp_module()) {
+                fprintf(stderr, "[UNIFIED] WARNING: HTP module failed to start\n");
+                g_htp_integration = false;
+            } else {
+                fprintf(stderr, "[UNIFIED] HTP module started (wait=%llums boost=%u)\n",
+                        (unsigned long long)(g_htp_starvation_wait_ns / 1000000),
+                        g_htp_starvation_boost);
+            }
+        }
+    }
+
+    // Starvation prevention — opt-in via environment variable
+    {
+        const char* v = getenv("SOFTPREEMPT_STARVATION_PREVENTION");
+        g_starvation_enabled = (v && v[0] == '1');
+        if (g_starvation_enabled) {
+            const char* wv = getenv("SOFTPREEMPT_STARVATION_WAIT_MS");
+            if (wv) g_starvation_wait_ns = (uint64_t)atoll(wv) * 1000000ULL;
+            const char* cv = getenv("SOFTPREEMPT_STARVATION_CHECK_MS");
+            if (cv) g_starvation_check_ms = (uint32_t)atoi(cv);
+
+            pthread_t starvation_tid;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_create(&starvation_tid, &attr, starvation_check_thread, nullptr);
+            pthread_attr_destroy(&attr);
+            LOG_INFO("[SCHEDULER] Starvation prevention enabled (wait=" << g_starvation_wait_ns/1000000
+                     << " ms, check=" << g_starvation_check_ms << " ms)");
+        }
+    }
+
     // Ignore SIGPIPE to prevent crashes on broken pipes
     signal(SIGPIPE, SIG_IGN);
 

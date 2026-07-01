@@ -10,6 +10,10 @@ g++ -shared -w -fPIC -O2 -I./common -I./OpenCL_Kernel_Scheduler/include ./OpenCL
 # libOpenCL_profiling_shim.so
 g++ -shared -w -fPIC -O2 -I./common -I./OpenCL_Kernel_Scheduler/include ./OpenCL_Shim/libOpenCL_profiling_shim.cpp -ldl -pthread -o libOpenCL_profiling_shim.so
 
-# OpenCL Kernel Scheduler
+# OpenCL Kernel Scheduler (unified coordinator with integrated HTP module)
 mkdir -p bin
-g++ -o ./bin/opencl_kernel_scheduler -I./common -I./OpenCL_Kernel_Scheduler/include ./OpenCL_Kernel_Scheduler/kernel_scheduler.cpp -ldl -lpthread
+g++ -O2 -std=c++17 -o ./bin/opencl_kernel_scheduler \
+    -I./common -I./OpenCL_Kernel_Scheduler/include \
+    ./OpenCL_Kernel_Scheduler/kernel_scheduler.cpp \
+    ./OpenCL_Kernel_Scheduler/htp_module.cpp \
+    -ldl -lpthread

@@ -225,17 +225,10 @@ int main(int argc, char** argv) {
         std::cerr << "clBuildProgram failed: " << status << std::endl;
         return 1;
     }
-    // A distinct cl_kernel object per layer, matching real inference graphs where each
-    // op is its own kernel object -- the scheduler's per-kernel timing/budget map is
-    // keyed by cl_kernel handle, so sharing one handle across differently-sized layers
-    // would corrupt its duration estimates.
-    std::vector<cl_kernel> kernels(layers.size());
-    for (size_t i = 0; i < layers.size(); ++i) {
-        kernels[i] = cl.CreateKernel(program, "layer_kernel", &status);
-        if (status != CL_SUCCESS) {
-            std::cerr << "clCreateKernel failed: " << status << std::endl;
-            return 1;
-        }
+    cl_kernel kernel = cl.CreateKernel(program, "layer_kernel", &status);
+    if (status != CL_SUCCESS) {
+        std::cerr << "clCreateKernel failed: " << status << std::endl;
+        return 1;
     }
 
     // Two ping-pong activation buffers + one static weight buffer, all sized to the
@@ -261,8 +254,7 @@ int main(int argc, char** argv) {
                                host_scratch.data(), 0, nullptr, nullptr);
 
         int cur = 0;
-        for (size_t li = 0; li < layers.size(); ++li) {
-            const Layer& l = layers[li];
+        for (auto& l : layers) {
             int in_elems = (int)std::min(l.in_elems, max_elems);
             if (in_elems <= 0) in_elems = 1;
             int out_elems = (int)std::min(l.out_elems, max_elems);
@@ -270,7 +262,6 @@ int main(int argc, char** argv) {
 
             cl_mem in_mem = buf[cur];
             cl_mem out_mem = buf[1 - cur];
-            cl_kernel kernel = kernels[li];
 
             cl.SetKernelArg(kernel, 0, sizeof(cl_mem), &in_mem);
             cl.SetKernelArg(kernel, 1, sizeof(cl_mem), &weight_buf);

@@ -67,7 +67,7 @@ void* vendor_opencl_lib = nullptr;
 void* load_vendor_func(const char* name) {
     // just for safety, check if the OpenCL library is loaded
     if (!vendor_opencl_lib) {
-        vendor_opencl_lib = dlopen("/usr/lib/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL); // /opt/qti/usr/lib/libOpenCL.so.adreno
+        vendor_opencl_lib = dlopen("/usr/lib/aarch64-linux-gnu/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL); // /opt/qti/usr/lib/libOpenCL.so.adreno
         if (!vendor_opencl_lib) {
             std::cerr << "[SHIM] dlopen failed: " << std::endl;
             exit(1);
@@ -90,9 +90,9 @@ void on_shim_load() {
 
     // Load the vendor-provided OpenCL library
     if (!vendor_opencl_lib) {
-        vendor_opencl_lib = dlopen("/usr/lib/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL);
+        vendor_opencl_lib = dlopen("/usr/lib/aarch64-linux-gnu/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL);
         if (!vendor_opencl_lib) {
-            std::cerr << "[SCHEDULER] dlopen failed: " << std::endl;
+            std::cerr << "[SHIM] dlopen failed: " << std::endl;
             exit(1);
         }
     }
