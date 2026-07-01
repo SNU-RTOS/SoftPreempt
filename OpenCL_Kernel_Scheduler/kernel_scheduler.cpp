@@ -346,7 +346,7 @@ void init_scheduler() {
 
     // Dynamically load the vendor-provided OpenCL library
     if (!vendor_opencl_lib) {
-        vendor_opencl_lib = dlopen("/usr/lib/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL);
+        vendor_opencl_lib = dlopen("/usr/lib/aarch64-linux-gnu/libOpenCL_vendor.so", RTLD_NOW | RTLD_LOCAL);
         if (!vendor_opencl_lib) {
             LOG_ERROR("[SCHEDULER] dlopen failed: " << dlerror());
             exit(1);
@@ -1554,22 +1554,17 @@ void* kernel_scheduling_thread(void*){
             */
             else if(kernel_request_info.type==TYPE_READ_BUFFER){
                 if(total_queued_kernel_execution_time_ns + 2000000 > MAX_KERNEL_EXECUTION_TIME_NS && total_queued_kernel_execution_time_ns != 0) {
-<<<<<<< HEAD
+                    {
+                        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+                        clFlushFn(_cl_command_queue);
+                    }
                     preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                     total_queued_kernel_execution_time_ns = 0; // reset after waiting
-=======
-                    clFlushFn(_cl_command_queue);
-                    precise_sleep_ns(total_queued_kernel_execution_time_ns);
-                    total_queued_kernel_execution_time_ns = 0;
-                    // Re-check for higher-priority work after sleep
-                    if (get_highest_priority() > sel_prio) continue;
->>>>>>> origin/latency-opt
                     continue;
                 }
 
                 void* map = mmap(nullptr, kernel_request_info.size, PROT_READ | PROT_WRITE, MAP_SHARED, kernel_request_info.shm_fd, 0);
 
-<<<<<<< HEAD
                 cl_int status;
                 {
                     std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
@@ -1578,21 +1573,11 @@ void* kernel_scheduling_thread(void*){
                     if(kernel_request_info.blocking == CL_NON_BLOCKING){
                         clFinishFn(_cl_command_queue);
                     }
-=======
-                cl_int status = clEnqueueReadBufferFn(_cl_command_queue,kernel_request_info.buffer,kernel_request_info.blocking,kernel_request_info.offset,kernel_request_info.size,map,0,nullptr,nullptr);
-
-                if(kernel_request_info.blocking == CL_NON_BLOCKING){
-                    clFinishFn(_cl_command_queue);
->>>>>>> origin/latency-opt
                 }
                 total_queued_kernel_execution_time_ns = 0;
 
                 if(kernel_request_info.client_fd>=0){
-<<<<<<< HEAD
                     writen(kernel_request_info.client_fd,&status,sizeof(status));
-=======
-                    write(kernel_request_info.client_fd,&status,sizeof(status));
->>>>>>> origin/latency-opt
                     munmap(map, kernel_request_info.shm_size);
                     close(kernel_request_info.shm_fd);
                     // client_fd is a persistent per-process connection; it is closed by
@@ -1610,15 +1595,12 @@ void* kernel_scheduling_thread(void*){
             }
             else if(kernel_request_info.type==TYPE_WRITE_BUFFER){
                 if(total_queued_kernel_execution_time_ns + 2000000 > MAX_KERNEL_EXECUTION_TIME_NS && total_queued_kernel_execution_time_ns != 0) {
-<<<<<<< HEAD
+                    {
+                        std::lock_guard<std::mutex> vendor_lock(g_vendor_mutex);
+                        clFlushFn(_cl_command_queue);
+                    }
                     preemptible_sleep(total_queued_kernel_execution_time_ns/1000, sel_prio);
                     total_queued_kernel_execution_time_ns = 0; // reset after waiting
-=======
-                    clFlushFn(_cl_command_queue);
-                    precise_sleep_ns(total_queued_kernel_execution_time_ns);
-                    total_queued_kernel_execution_time_ns = 0;
-                    if (get_highest_priority() > sel_prio) continue;
->>>>>>> origin/latency-opt
                     continue;
                 }
 
