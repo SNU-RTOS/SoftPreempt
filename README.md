@@ -1,88 +1,52 @@
-# SoftPreempt
+# SoftPreempt (CUDA)
 
-SoftPreempt is a research project focused on software-level GPU preemption that does not require any kind of modification to hardware, system software (kernel), and user code. It intercepts OpenCL API calls from the user process and schedules it based on process priority for GPU preemption.
+This branch ports SoftPreempt to CUDA. SoftPreempt does software-level GPU preemption without changes to hardware, the OS kernel or user code. A shim library intercepts CUDA kernel launches from user processes. A scheduler daemon then grants execution by process priority.
 
-This work has been **accepted for publication at [IEEE AIoT 2025](https://www.ieee-aiot.org/)**, where it will be presented.
+The OpenCL version is on the `main` branch.
 
-## Features
+## Components
 
-- **OpenCL Kernel Scheduler**: A user-space scheduler for OpenCL kernels, supporting priority queues and advanced scheduling algorithms.
-- **OpenCL Shim**: Library (`libOpenCL_shim.so`) for intercepting OpenCL API calls of user processes and forwarding them to the OpenCL kernel scheduler.
+- **CUDA Shim** (`libcuda_shim.so`): Loaded with `LD_PRELOAD`. It stages kernel launches locally and asks the scheduler for an execution token. It launches the staged kernels only after the scheduler grants the token. It resolves CUDA symbols with `dlopen` at runtime, so it does not link against `libcudart`.
+- **CUDA Kernel Scheduler** (`cuda_kernel_scheduler`): A pure C++ daemon that does not need a GPU. It grants tokens to the pending process with the highest priority.
 
 ## Directory Structure
 
 ```
-build.sh    # Build script
-common/     # Header files for both the OpenCL shim and kernel scheduler
-    image_utils.hpp
+build.sh                  # Build script
+common/                   # Headers shared by the shim and the scheduler
     ipc.hpp
     logging.hpp
-OpenCL_Kernel_Scheduler/ 
-    kernel_scheduler.cpp # Main code of the OpenCL kernel scheduler
-    include/             # Header files used by the OpenCL kernel scheduler
-        enums_and_structs.hpp
-        priority_kernel_queue.hpp
-        CL/
-OpenCL_Shim/            
-    libOpenCL_profiling_shim.cpp # OpenCL shim for profiling purpose
-    libOpenCL_shim.cpp   # OpenCL shim for intercepting API calls from user processes
+    priority_kernel_queue.hpp
+CUDA_Kernel_Scheduler/
+    cuda_kernel_scheduler.cpp
+CUDA_Shim/
+    libcuda_shim.cpp
+tests/
+    test_high_priority.cu
+    test_low_priority.cu
 ```
 
 ## Building
 
-To build the project and all components, run:
+Requirements: `g++`, `nvcc` (CUDA 13.0). Set `CUDA_HOME` if CUDA is not installed in `/usr/local/cuda-13.0`.
 
 ```sh
 ./build.sh
 ```
 
-The resulting binaries and libraries will be placed in the `bin/` directory and the project root, respectively.
+The build places `libcuda_shim.so` in the project root and the executables in `bin/`.
 
 ## Usage
 
-### Applying the OpenCL Shim
+```sh
+./bin/cuda_kernel_scheduler &
+LD_PRELOAD=./libcuda_shim.so ./your_cuda_app
+```
 
-To use the OpenCL shim library, follow these steps:
+To run the tests:
 
-1. **Rename the Vendor Library**  
-   Rename your existing vendor OpenCL library (typically in `/usr/lib`) to `libOpenCL_vendor.so`:
-   ```sh
-   sudo mv /usr/lib/libOpenCL.so /usr/lib/libOpenCL_vendor.so
-   ```
-
-2. **Install the Shim Library**  
-   Copy `libOpenCL_shim.so` into `/usr/lib`:
-   ```sh
-   sudo cp ./libOpenCL_shim.so /usr/lib/
-   ```
-
-3. **Create a Symbolic Link**  
-   Create a symbolic link named `libOpenCL.so` pointing to `libOpenCL_shim.so`:
-   ```sh
-   sudo ln -sf /usr/lib/libOpenCL_shim.so /usr/lib/libOpenCL.so
-   ```
-
-Now, all OpenCL applications on the system will use the shim library transparently.
-
-> **Note:** To use `libOpenCL_profiling_shim.so`, follow the same steps above but with `libOpenCL_shim.so` as `libOpenCL_profiling_shim.so`
-
-> **Note:** You can revert these changes by `ldconfig`. 
-
-### Launching the OpenCL Kernel Scheduler
-
-Run the kernel scheduler binary from `bin/opencl_kernel_scheduler`.
-
-### Running applications
-
-Now, you can run an application that uses LiteRT v1.4.0. We currently support only LiteRT. 
-
-Or you can make up your own application that directly uses OpenCL and test it.
-
-To assign priority to applications, you should run it with:
-   ```sh
-   sudo chrt -f [priority_level] [your_executable]
-   ```
-
-## Contact
-
-For questions or collaboration, please contact the project maintainers.
+```sh
+./bin/cuda_kernel_scheduler &
+LD_PRELOAD=./libcuda_shim.so ./bin/test_low_priority &
+chrt -f 10 env LD_PRELOAD=./libcuda_shim.so ./bin/test_high_priority
+```

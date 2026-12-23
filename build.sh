@@ -1,15 +1,55 @@
-# Author: Namcheol Lee
-# Affiliation: Real-Time Operating System Laboratory, Seoul National University
-# Contact: nclee@redwood.snu.ac.kr
-# Date: 2025-07-02
-# Description: Script for building SoftPreempt components
+#!/usr/bin/env bash
+# Build script for SoftPreemptCUDA
+# Requires: g++, nvcc (CUDA 13.0), libcudart.so at runtime
 
-# libOpenCL_shim.so
-g++ -shared -w -fPIC -O2 -I./common ./OpenCL_Shim/libOpenCL_shim.cpp -ldl -pthread -o libOpenCL_shim.so
+set -e
 
-# libOpenCL_profiling_shim.so
-g++ -shared -w -fPIC -O2 -I./common ./OpenCL_Shim/libOpenCL_profiling_shim.cpp -ldl -pthread -o libOpenCL_profiling_shim.so
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-# OpenCL Kernel Scheduler
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
+CUDA_INC="${CUDA_HOME}/include"
+
 mkdir -p bin
-g++ -o ./bin/opencl_kernel_scheduler -I./common ./OpenCL_Kernel_Scheduler/kernel_scheduler.cpp -ldl -lpthread
+
+# ── libcuda_shim.so ───────────────────────────────────────────────────────────
+# Does NOT link against -lcudart: resolves all CUDA symbols via dlopen at runtime.
+# Include CUDA headers only for type definitions (dim3, cudaError_t, etc.).
+echo "[build] Compiling libcuda_shim.so ..."
+g++ -shared -w -fPIC -O2 \
+    -I./common \
+    -I"${CUDA_INC}" \
+    ./CUDA_Shim/libcuda_shim.cpp \
+    -ldl -pthread \
+    -o libcuda_shim.so
+
+# ── cuda_kernel_scheduler ─────────────────────────────────────────────────────
+# Pure C++ scheduling daemon — no GPU, no nvcc required.
+echo "[build] Compiling cuda_kernel_scheduler ..."
+g++ -O2 \
+    -I./common \
+    ./CUDA_Kernel_Scheduler/cuda_kernel_scheduler.cpp \
+    -ldl -lpthread \
+    -o ./bin/cuda_kernel_scheduler
+
+# ── Test programs ─────────────────────────────────────────────────────────────
+if [ -d tests ]; then
+    echo "[build] Compiling test programs ..."
+    nvcc -O2 -I./common -I"${CUDA_INC}" \
+        tests/test_high_priority.cu \
+        -o ./bin/test_high_priority
+
+    nvcc -O2 -I./common -I"${CUDA_INC}" \
+        tests/test_low_priority.cu \
+        -o ./bin/test_low_priority
+fi
+
+echo "[build] Done."
+echo ""
+echo "Usage:"
+echo "  1. Start the scheduler:  ./bin/cuda_kernel_scheduler &"
+echo "  2. Run an app:           LD_PRELOAD=./libcuda_shim.so ./your_cuda_app"
+echo "  3. Run the tests:"
+echo "       ./bin/cuda_kernel_scheduler &"
+echo "       LD_PRELOAD=./libcuda_shim.so ./bin/test_low_priority &"
+echo "       chrt -f 10 LD_PRELOAD=./libcuda_shim.so ./bin/test_high_priority"

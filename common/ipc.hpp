@@ -3,80 +3,67 @@
  * Affiliation: Real-Time Operating System Laboratory, Seoul National University
  * Contact: nclee@redwood.snu.ac.kr
  * Date: 2025-07-02
- * Description: Data structures for IPC
+ * Description: IPC data structures for SoftPreemptCUDA
+ *
+ * Unlike the OpenCL version, the CUDA scheduler daemon does NOT own the GPU
+ * context. Kernel code stays in the application process. The daemon is a pure
+ * scheduling coordinator that grants execution tokens based on priority.
  ********************************************************/
- 
+
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/types.h>
 
-#define SOCKET_PATH "/tmp/opencl_scheduler.sock"
-typedef uint64_t ResourceId;
-#define PLATFORM_RESOURCE_ID ((ResourceId)0xdead1000)
-#define DEVICE_RESOURCE_ID ((ResourceId)0xdead2000)
-#define CONTEXT_RESOURCE_ID ((ResourceId)0xdead3000)
+#define CUDA_SOCKET_PATH "/tmp/cuda_scheduler.sock"
 
-// request types
-enum RequestType : uint32_t {
-    REQ_GET_PLATFORM_IDS = 1,
-    REQ_GET_PLATFORM_INFO = 2,
-    REQ_GET_DEVICE_IDS = 3,
-    REQ_GET_DEVICE_INFO = 4,
-    REQ_CREATE_CONTEXT = 5,
-    REQ_CREATE_PROGRAM_WITH_SOURCE = 6,
-    REQ_BUILD_PROGRAM = 7,
-    REQ_CREATE_KERNEL = 8,
-    REQ_CREATE_BUFFER = 9,
-    REQ_SET_KERNEL_ARG = 10,
-    REQ_CREATE_COMMAND_QUEUE_WITH_PROPERTIES = 11,
-    REQ_ENQUEUE_WRITE_BUFFER = 12,
-    REQ_ENQUEUE_NDRANGE_KERNEL = 13,
-    REQ_ENQUEUE_READ_BUFFER = 14,
-    REQ_GET_SUPPORTED_IMAGE_FORMATS = 15,
-    REQ_GET_KERNEL_WORK_GROUP_INFO = 16,
-    REQ_CREATE_IMAGE = 17,
-    REQ_CREATE_SUBBUFFER = 18,
-    REQ_RELEASE_MEM_OBJECT = 19,
-    REQ_RELEASE_KERNEL = 20,
-    REQ_RELEASE_PROGRAM = 21,
-    REQ_RELEASE_COMMAND_QUEUE = 22,
-    REQ_RELEASE_CONTEXT = 23,
-    REQ_RETAIN_PROGRAM = 24,
-    REQ_FLUSH = 25,
-    REQ_FINISH = 26,
+// ── Request type tag (first 4 bytes of every shim→daemon message) ─────────────
+enum CudaRequestType : uint32_t {
+    CUDA_REQ_REGISTER       = 0,  // Process registers: pid + priority
+    CUDA_REQ_KERNEL_PENDING = 1,  // Batch staged locally, requesting execution token
+    CUDA_REQ_BATCH_COMPLETE = 2,  // Batch done executing, reporting actual timing
+    CUDA_REQ_UNREGISTER     = 3,  // Process is exiting
 };
 
-// Shared memory types
-enum ShmType : uint32_t { 
-    SHM_TYPE_BUFFER = 1, 
-    SHM_TYPE_IMAGE = 2, 
-    SHM_TYPE_KERNEL = 3,
-    SHM_TYPE_KERNEL_BATCH = 4,
- };
+// ── Wire messages (shim → daemon) ─────────────────────────────────────────────
 
- // Shared memory header
-struct ShmHeader {
-    uint32_t type;            // ShmKind
-    uint32_t flags;           // CL flags (only CL_MEM_* bits)
-    size_t   size;            // bytes in mapping
-    uint32_t extra;           // reserved (0 for buffer, depth for image, …)
+// Sent once on first CUDA API call.
+// priority: 0 = SCHED_OTHER; 1-100 = SCHED_FIFO/RR sched_priority + 1
+struct CudaRegisterMsg {
+    CudaRequestType type;   // = CUDA_REQ_REGISTER
+    pid_t           pid;
+    uint32_t        priority;
 };
 
-// Kernel argument structure
-struct KernelArg {
-    cl_uint index;
-    size_t size;
-    uint8_t value[64]; // 64 bytes is enough for most types
+// Sent when a kernel batch is ready to execute and the shim wants a token.
+// estimated_time_ns: EWMA of prior batches (0 on first call).
+struct CudaKernelPendingMsg {
+    CudaRequestType type;              // = CUDA_REQ_KERNEL_PENDING
+    pid_t           pid;
+    uint32_t        kernel_count;
+    uint64_t        estimated_time_ns;
 };
 
-// Kernel enqueue information sent from the OpenCL shim
-struct KernelEnqueueInfo {
-    pid_t pid;
-    ResourceId cmd_queue_rid;
-    ResourceId kernel_rid;
-    cl_uint work_dim;
-    size_t global_offset[3];
-    size_t global_work_size[3];
-    size_t local_work_size[3];
-    cl_uint num_args;
+// Sent after the batch has completed and cudaStreamSynchronize has returned.
+struct CudaBatchCompleteMsg {
+    CudaRequestType type;          // = CUDA_REQ_BATCH_COMPLETE
+    pid_t           pid;
+    uint64_t        actual_time_ns;
+    uint32_t        kernel_count;
+};
+
+// Sent in the atexit destructor.
+struct CudaUnregisterMsg {
+    CudaRequestType type;   // = CUDA_REQ_UNREGISTER
+    pid_t           pid;
+};
+
+// ── Wire messages (daemon → shim) ─────────────────────────────────────────────
+
+// Response to CUDA_REQ_KERNEL_PENDING.  The shim blocks waiting for this.
+// granted is always true in the current design.
+// time_slot_ns is advisory — the shim does not enforce it (cooperative preemption).
+struct CudaGrantMsg {
+    uint8_t  granted;         // 1 = go ahead
+    uint64_t time_slot_ns;    // advisory ceiling for this batch
 };
