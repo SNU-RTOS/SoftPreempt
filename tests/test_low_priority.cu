@@ -4,7 +4,7 @@
  * Runs a compute-intensive kernel repeatedly so a high-priority process
  * launched later can preempt its time on the GPU.
  *
- * Build: nvcc -O2 test_low_priority.cu -o test_low_priority
+ * Build: nvcc -O2 -cudart shared test_low_priority.cu -o test_low_priority
  * Run:   LD_PRELOAD=./libcuda_shim.so ./test_low_priority
  ********************************************************/
 

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build script for SoftPreemptCUDA
 # Requires: g++, nvcc (CUDA 13.0), libcudart.so at runtime
+#
+# Applications must link libcudart dynamically (nvcc -cudart shared).
+# nvcc links it statically by default, and LD_PRELOAD cannot intercept a
+# statically linked runtime.
 
 set -e
 
@@ -33,13 +37,14 @@ g++ -O2 \
     -o ./bin/cuda_kernel_scheduler
 
 # ── Test programs ─────────────────────────────────────────────────────────────
+# -cudart shared: required so libcuda_shim.so can intercept the CUDA runtime.
 if [ -d tests ]; then
     echo "[build] Compiling test programs ..."
-    nvcc -O2 -I./common -I"${CUDA_INC}" \
+    nvcc -O2 -cudart shared -I./common -I"${CUDA_INC}" \
         tests/test_high_priority.cu \
         -o ./bin/test_high_priority
 
-    nvcc -O2 -I./common -I"${CUDA_INC}" \
+    nvcc -O2 -cudart shared -I./common -I"${CUDA_INC}" \
         tests/test_low_priority.cu \
         -o ./bin/test_low_priority
 fi
@@ -49,6 +54,7 @@ echo ""
 echo "Usage:"
 echo "  1. Start the scheduler:  ./bin/cuda_kernel_scheduler &"
 echo "  2. Run an app:           LD_PRELOAD=./libcuda_shim.so ./your_cuda_app"
+echo "     (build the app with: nvcc -cudart shared ...)"
 echo "  3. Run the tests:"
 echo "       ./bin/cuda_kernel_scheduler &"
 echo "       LD_PRELOAD=./libcuda_shim.so ./bin/test_low_priority &"

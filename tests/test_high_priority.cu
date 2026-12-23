@@ -4,8 +4,8 @@
  * Launch with chrt -f 10 so the OS priority is elevated, causing the shim
  * to register a higher priority with the scheduler daemon.
  *
- * Build: nvcc -O2 test_high_priority.cu -o test_high_priority
- * Run:   chrt -f 10 LD_PRELOAD=./libcuda_shim.so ./test_high_priority
+ * Build: nvcc -O2 -cudart shared test_high_priority.cu -o test_high_priority
+ * Run:   chrt -f 10 env LD_PRELOAD=./libcuda_shim.so ./test_high_priority
  *
  * Expected: this process completes its kernels before the co-running
  * test_low_priority process, even if it started later.

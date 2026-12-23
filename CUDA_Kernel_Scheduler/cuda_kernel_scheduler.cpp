@@ -13,324 +13,226 @@
  *      sends it a GRANT, then blocks waiting for BATCH_COMPLETE.
  *   4. After BATCH_COMPLETE the loop continues and picks the next process.
  *
+ * Threading: each client connection has one handler thread, which is the
+ * ONLY reader of that socket.  The scheduling thread only writes GRANTs; it
+ * learns about BATCH_COMPLETE (or a disconnect) from the handler thread
+ * through g_cv.  All shared state is protected by g_mutex.
+ *
  * Usage:
  *   ./bin/cuda_kernel_scheduler &
  ********************************************************/
 
 #include <array>
-#include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 
 #include "ipc.hpp"
 #include "logging.hpp"
-#include "priority_kernel_queue.hpp"
-
-// ── Priority bitmap and queues (same design as OpenCL scheduler) ──────────────
 
 constexpr uint32_t PRIORITY_LEVELS = 256;
-static std::atomic<uint64_t> top_bitmap{0};
-static std::atomic<uint64_t> priority_bitmap[(PRIORITY_LEVELS + 63) / 64]{};
 
-// Each entry in the queue represents a pending process waiting for a grant.
-struct PendingProcess {
-    pid_t    pid;
-    int      client_fd;           // persistent connection — writable for grants
-    uint32_t priority;
-    uint32_t kernel_count;
-    uint64_t estimated_time_ns;
+// One connected shim process.  The socket is closed when the last reference
+// goes away, so a GRANT can never be written to a reused file descriptor.
+struct Client {
+    int      fd;
+    pid_t    pid        = -1;
+    uint32_t priority   = 0;
+    uint64_t ewma_ns    = 0;      // execution time history
+    bool     alive      = true;   // false after disconnect / UNREGISTER
+
+    explicit Client(int f) : fd(f) {}
+    ~Client() { close(fd); }
+};
+using ClientPtr = std::shared_ptr<Client>;
+
+struct PendingRequest {
+    ClientPtr client;
+    uint32_t  kernel_count;
+    uint64_t  estimated_time_ns;
 };
 
-static std::array<PriorityKernelQueue<PendingProcess, 2048>, PRIORITY_LEVELS> prio_queues;
+// ── Shared state (protected by g_mutex) ───────────────────────────────────────
+static std::mutex              g_mutex;
+static std::condition_variable g_cv;
+static std::array<std::deque<PendingRequest>, PRIORITY_LEVELS> g_queues;
+static size_t    g_pending_count = 0;
+static ClientPtr g_running;              // client holding the token, if any
+static bool      g_running_done  = false;
 
-// Per-process state (protected by g_map_mutex)
-static std::mutex g_map_mutex;
-static std::unordered_map<pid_t, uint32_t> pid_to_priority;
-static std::unordered_map<pid_t, int>      pid_to_fd;
-static std::unordered_map<pid_t, uint64_t> pid_to_ewma_ns;  // execution time history
+// ── Socket helpers ────────────────────────────────────────────────────────────
 
-// eventfd wakes the scheduling thread when new work arrives
-static int wake_fd = -1;
-
-// ── Bitmap helpers (verbatim from OpenCL kernel_scheduler.cpp) ───────────────
-
-inline void set_priority_bit(uint32_t prio) {
-    uint32_t idx = prio / 64;
-    uint32_t bit = prio % 64;
-    priority_bitmap[idx].fetch_or(1ULL << bit, std::memory_order_relaxed);
-    top_bitmap.fetch_or(1ULL << idx, std::memory_order_relaxed);
+static bool recv_all(int fd, void* buf, size_t len) {
+    char* p = (char*)buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
 }
 
-inline void clear_priority_bit(uint32_t prio) {
-    uint32_t idx = prio / 64;
-    uint32_t bit = prio % 64;
-    priority_bitmap[idx].fetch_and(~(1ULL << bit), std::memory_order_relaxed);
-    if (priority_bitmap[idx].load(std::memory_order_relaxed) == 0)
-        top_bitmap.fetch_and(~(1ULL << idx), std::memory_order_relaxed);
+static bool send_all(int fd, const void* buf, size_t len) {
+    const char* p = (const char*)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
 }
 
-inline uint32_t get_highest_priority() {
-    uint64_t top = top_bitmap.load(std::memory_order_relaxed);
-    if (top == 0) return PRIORITY_LEVELS;
+// Reads the rest of a message whose type tag has already been read.
+template <typename Msg>
+static bool recv_body(int fd, Msg& msg) {
+    return recv_all(fd, (char*)&msg + sizeof(CudaRequestType),
+                    sizeof(Msg) - sizeof(CudaRequestType));
+}
 
-    uint32_t idx  = 63 - __builtin_clzll(top);
-    uint64_t bits = priority_bitmap[idx].load(std::memory_order_relaxed);
-    uint32_t bit  = 63 - __builtin_clzll(bits);
-    return idx * 64 + bit;
+static void update_ewma(uint64_t& ewma, uint64_t sample) {
+    ewma = (ewma == 0) ? sample : (ewma * 7 + sample) / 8;
+}
+
+// Marks a client gone: drops its queued requests and releases the scheduling
+// thread if it is waiting on this client.  Caller must hold g_mutex.
+static void retire_client_locked(const ClientPtr& c) {
+    c->alive = false;
+    for (auto& q : g_queues) {
+        for (auto it = q.begin(); it != q.end();) {
+            if (it->client == c) { it = q.erase(it); --g_pending_count; }
+            else ++it;
+        }
+    }
+    if (g_running == c) g_running_done = true;
+    g_cv.notify_all();
 }
 
 // ── Per-client handler thread ─────────────────────────────────────────────────
-// Handles REGISTER, KERNEL_PENDING, BATCH_COMPLETE, and UNREGISTER from one
-// persistent client connection.  The scheduling thread handles the actual
-// grant/wait cycle; this thread just enqueues pending requests.
 
-static void handle_client(int client_fd) {
-    pid_t    client_pid   = -1;
-    uint32_t client_prio  = 0;
-
+static void handle_client(ClientPtr c) {
     while (true) {
-        // Read request type tag
         CudaRequestType req_type;
-        ssize_t n = read(client_fd, &req_type, sizeof(req_type));
-        if (n <= 0) {
-            // Connection closed or error
-            if (client_pid != -1) {
-                LOG_INFO("[SCHEDULER] Client pid=" << client_pid << " disconnected");
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                pid_to_priority.erase(client_pid);
-                pid_to_fd.erase(client_pid);
-                pid_to_ewma_ns.erase(client_pid);
-            }
+        if (!recv_all(c->fd, &req_type, sizeof(req_type))) {
+            LOG_INFO("[SCHEDULER] Client pid=" << c->pid << " disconnected");
             break;
         }
 
         if (req_type == CUDA_REQ_REGISTER) {
             CudaRegisterMsg msg;
-            // We already read the type field; read the rest
-            n = read(client_fd, (char*)&msg + sizeof(CudaRequestType),
-                     sizeof(msg) - sizeof(CudaRequestType));
-            if (n < 0) { perror("[SCHEDULER] read REGISTER"); break; }
-
-            client_pid  = msg.pid;
-            client_prio = msg.priority;
-
-            {
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                pid_to_priority[client_pid] = client_prio;
-                pid_to_fd[client_pid]       = client_fd;
-                if (pid_to_ewma_ns.find(client_pid) == pid_to_ewma_ns.end())
-                    pid_to_ewma_ns[client_pid] = 0;
-            }
-
-            LOG_INFO("[SCHEDULER] REGISTER: pid=" << client_pid
-                     << " prio=" << client_prio);
+            if (!recv_body(c->fd, msg)) break;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            c->pid      = msg.pid;
+            c->priority = msg.priority < PRIORITY_LEVELS ? msg.priority
+                                                         : PRIORITY_LEVELS - 1;
+            LOG_INFO("[SCHEDULER] REGISTER: pid=" << c->pid << " prio=" << c->priority);
         }
         else if (req_type == CUDA_REQ_KERNEL_PENDING) {
             CudaKernelPendingMsg msg;
-            n = read(client_fd, (char*)&msg + sizeof(CudaRequestType),
-                     sizeof(msg) - sizeof(CudaRequestType));
-            if (n < 0) { perror("[SCHEDULER] read KERNEL_PENDING"); break; }
-
-            LOG_INFO("[SCHEDULER] KERNEL_PENDING: pid=" << msg.pid
+            if (!recv_body(c->fd, msg)) break;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            LOG_INFO("[SCHEDULER] KERNEL_PENDING: pid=" << c->pid
                      << " count=" << msg.kernel_count
                      << " est_ns=" << msg.estimated_time_ns);
-
-            uint32_t prio = client_prio;
-            {
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                auto it = pid_to_priority.find(msg.pid);
-                if (it != pid_to_priority.end()) prio = it->second;
-            }
-
-            PendingProcess pp;
-            pp.pid               = msg.pid;
-            pp.client_fd         = client_fd;
-            pp.priority          = prio;
-            pp.kernel_count      = msg.kernel_count;
-            pp.estimated_time_ns = msg.estimated_time_ns;
-
-            bool was_empty = false;
-            bool ok = prio_queues[prio].push(std::move(pp), was_empty);
-            if (!ok) {
-                fprintf(stderr, "[SCHEDULER] prio_queue full for prio %u\n", prio);
-                continue;
-            }
-
-            set_priority_bit(prio);
-
-            if (was_empty) {
-                uint64_t one = 1;
-                eventfd_write(wake_fd, one);
-                LOG_INFO("[SCHEDULER] Woke scheduling thread");
-            }
+            g_queues[c->priority].push_back({c, msg.kernel_count, msg.estimated_time_ns});
+            ++g_pending_count;
+            g_cv.notify_all();
         }
         else if (req_type == CUDA_REQ_BATCH_COMPLETE) {
-            // The scheduling thread already read this after granting; this path
-            // should not normally be reached here.  Handle it gracefully anyway.
             CudaBatchCompleteMsg msg;
-            n = read(client_fd, (char*)&msg + sizeof(CudaRequestType),
-                     sizeof(msg) - sizeof(CudaRequestType));
-            if (n < 0) { perror("[SCHEDULER] read BATCH_COMPLETE"); break; }
-
-            {
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                auto& ewma = pid_to_ewma_ns[msg.pid];
-                if (ewma == 0)
-                    ewma = msg.actual_time_ns;
-                else
-                    ewma = (ewma * 7 + msg.actual_time_ns) / 8;
+            if (!recv_body(c->fd, msg)) break;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            update_ewma(c->ewma_ns, msg.actual_time_ns);
+            LOG_INFO("[SCHEDULER] BATCH_COMPLETE: pid=" << c->pid
+                     << " actual_ns=" << msg.actual_time_ns
+                     << " kernels=" << msg.kernel_count);
+            if (g_running == c) {
+                g_running_done = true;
+                g_cv.notify_all();
+            } else {
+                fprintf(stderr, "[SCHEDULER] BATCH_COMPLETE from pid=%d without a grant\n",
+                        (int)c->pid);
             }
-
-            LOG_INFO("[SCHEDULER] BATCH_COMPLETE (from handler): pid=" << msg.pid
-                     << " actual_ns=" << msg.actual_time_ns);
         }
         else if (req_type == CUDA_REQ_UNREGISTER) {
             CudaUnregisterMsg msg;
-            n = read(client_fd, (char*)&msg + sizeof(CudaRequestType),
-                     sizeof(msg) - sizeof(CudaRequestType));
-            if (n < 0) { perror("[SCHEDULER] read UNREGISTER"); break; }
-
-            LOG_INFO("[SCHEDULER] UNREGISTER: pid=" << msg.pid);
-            {
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                pid_to_priority.erase(msg.pid);
-                pid_to_fd.erase(msg.pid);
-                pid_to_ewma_ns.erase(msg.pid);
-            }
+            recv_body(c->fd, msg);
+            LOG_INFO("[SCHEDULER] UNREGISTER: pid=" << c->pid);
             break;
         }
         else {
             fprintf(stderr, "[SCHEDULER] Unknown request type %u from pid=%d\n",
-                    (unsigned)req_type, client_pid);
+                    (unsigned)req_type, (int)c->pid);
             break;
         }
     }
 
-    close(client_fd);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    retire_client_locked(c);
 }
 
 // ── Scheduling thread ─────────────────────────────────────────────────────────
-// Grants tokens to the highest-priority pending process, then waits for
-// BATCH_COMPLETE before scheduling the next.
+// Grants the token to the highest-priority pending request (FIFO within a
+// priority level), then waits for BATCH_COMPLETE before scheduling the next.
 
 static void scheduling_thread_fn() {
     LOG_INFO("[SCHEDULER] Scheduling thread started");
 
+    std::unique_lock<std::mutex> lock(g_mutex);
     while (true) {
-        // Block until work arrives
-        uint64_t buf = 0;
-        ssize_t r = read(wake_fd, &buf, sizeof(buf));
-        if (r < 0) { perror("[SCHEDULER] eventfd read"); continue; }
+        g_cv.wait(lock, [] { return g_pending_count > 0; });
 
-        // Drain all available work in priority order
-        while (true) {
-            uint32_t prio = get_highest_priority();
-            if (prio == PRIORITY_LEVELS) break;  // nothing left
-
-            PendingProcess proc;
-            if (!prio_queues[prio].peek(proc)) {
-                clear_priority_bit(prio);
-                continue;
+        PendingRequest req;
+        uint32_t prio = PRIORITY_LEVELS;
+        while (prio-- > 0) {
+            if (!g_queues[prio].empty()) {
+                req = std::move(g_queues[prio].front());
+                g_queues[prio].pop_front();
+                --g_pending_count;
+                break;
             }
-
-            // Determine advisory time slot
-            uint64_t time_slot_ns = 1000000ULL;  // default 1 ms
-            {
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                auto it = pid_to_ewma_ns.find(proc.pid);
-                if (it != pid_to_ewma_ns.end() && it->second > 0)
-                    time_slot_ns = it->second;
-            }
-
-            // Send execution grant
-            CudaGrantMsg grant;
-            grant.granted      = 1;
-            grant.time_slot_ns = time_slot_ns;
-
-            LOG_INFO("[SCHEDULER] GRANT → pid=" << proc.pid
-                     << " prio=" << prio
-                     << " slot_ns=" << time_slot_ns);
-
-            ssize_t w = write(proc.client_fd, &grant, sizeof(grant));
-            if (w < 0) {
-                // Process crashed
-                perror("[SCHEDULER] write GRANT (EPIPE?)");
-                prio_queues[prio].commit_pop();
-                if (prio_queues[prio].empty()) clear_priority_bit(prio);
-                // Clean up maps
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                pid_to_priority.erase(proc.pid);
-                pid_to_fd.erase(proc.pid);
-                pid_to_ewma_ns.erase(proc.pid);
-                continue;
-            }
-
-            prio_queues[prio].commit_pop();
-            if (prio_queues[prio].empty()) clear_priority_bit(prio);
-
-            // Wait for BATCH_COMPLETE from this process.
-            // The client_fd is a persistent connection. The next message from it
-            // will be BATCH_COMPLETE (the shim guarantees this ordering: it only
-            // sends another KERNEL_PENDING after sending BATCH_COMPLETE).
-            CudaRequestType rtype;
-            ssize_t n = read(proc.client_fd, &rtype, sizeof(rtype));
-            if (n <= 0) {
-                // Process crashed mid-execution
-                LOG_INFO("[SCHEDULER] Client pid=" << proc.pid << " died mid-batch");
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                pid_to_priority.erase(proc.pid);
-                pid_to_fd.erase(proc.pid);
-                pid_to_ewma_ns.erase(proc.pid);
-                continue;
-            }
-
-            if (rtype != CUDA_REQ_BATCH_COMPLETE) {
-                fprintf(stderr,
-                    "[SCHEDULER] Expected BATCH_COMPLETE but got type=%u from pid=%d\n",
-                    (unsigned)rtype, proc.pid);
-                continue;
-            }
-
-            CudaBatchCompleteMsg complete;
-            n = read(proc.client_fd, (char*)&complete + sizeof(CudaRequestType),
-                     sizeof(complete) - sizeof(CudaRequestType));
-            if (n < 0) { perror("[SCHEDULER] read BATCH_COMPLETE"); continue; }
-
-            LOG_INFO("[SCHEDULER] BATCH_COMPLETE ← pid=" << complete.pid
-                     << " actual_ns=" << complete.actual_time_ns
-                     << " kernels=" << complete.kernel_count);
-
-            // Update EWMA
-            {
-                std::lock_guard<std::mutex> lock(g_map_mutex);
-                auto& ewma = pid_to_ewma_ns[complete.pid];
-                if (ewma == 0)
-                    ewma = complete.actual_time_ns;
-                else
-                    ewma = (ewma * 7 + complete.actual_time_ns) / 8;
-            }
-
-            // Loop immediately — pick next highest priority without waiting
         }
+
+        // Advisory time slot: the client's EWMA, default 1 ms
+        CudaGrantMsg grant;
+        memset(&grant, 0, sizeof(grant));
+        grant.granted      = 1;
+        grant.time_slot_ns = req.client->ewma_ns ? req.client->ewma_ns : 1000000ULL;
+
+        g_running      = req.client;
+        g_running_done = false;
+
+        LOG_INFO("[SCHEDULER] GRANT → pid=" << req.client->pid
+                 << " prio=" << prio << " slot_ns=" << grant.time_slot_ns);
+
+        lock.unlock();
+        bool sent = send_all(req.client->fd, &grant, sizeof(grant));
+        lock.lock();
+
+        if (!sent) {
+            // Client went away; its handler thread retires it.
+            LOG_INFO("[SCHEDULER] GRANT to pid=" << req.client->pid << " failed");
+        } else {
+            // Released by the handler thread on BATCH_COMPLETE or disconnect.
+            g_cv.wait(lock, [] { return g_running_done; });
+        }
+        g_running.reset();
     }
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    // Create eventfd for scheduling thread wakeup
-    wake_fd = eventfd(0, EFD_SEMAPHORE);
-    if (wake_fd < 0) { perror("eventfd"); return 1; }
-
     // Start scheduling thread
     std::thread sched_thread(scheduling_thread_fn);
     sched_thread.detach();
@@ -357,13 +259,13 @@ int main() {
     printf("[SCHEDULER] cuda_kernel_scheduler listening on %s\n", CUDA_SOCKET_PATH);
     fflush(stdout);
 
-    // Accept loop — spawn a thread per client
+    // Accept loop — spawn a handler thread per client
     while (true) {
         int client_fd = accept(server_fd, nullptr, nullptr);
         if (client_fd < 0) { perror("accept"); continue; }
 
         LOG_INFO("[SCHEDULER] New client connected fd=" << client_fd);
-        std::thread t(handle_client, client_fd);
+        std::thread t(handle_client, std::make_shared<Client>(client_fd));
         t.detach();
     }
 

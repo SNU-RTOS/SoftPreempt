@@ -8,17 +8,23 @@
  * Usage:
  *   LD_PRELOAD=/path/to/libcuda_shim.so ./your_cuda_app
  *
- * The shim intercepts cudaLaunchKernel and related synchronization calls.
+ * The shim intercepts kernel launches and related synchronization calls.
  * Kernel launches are batched (up to MAX_KERNEL_BATCH_SIZE per stream) and
  * held until a synchronization point, at which point the shim requests an
  * execution token from the cuda_kernel_scheduler daemon.  Only after the
  * daemon grants the token does the shim actually launch the queued kernels.
  *
- * NOTE: void** args in cudaLaunchKernel is captured by pointer only (no deep
- * copy).  This is safe as long as drain_batch() is always called from a
- * synchronization point that occurs before the caller's arg storage goes out
- * of scope.  Do not queue kernels across function-return boundaries if those
- * functions stack-allocate their arg arrays.
+ * Intercepted launch entry points:
+ *   cudaLaunchKernel / cudaLaunchKernel_ptsz         (explicit API calls)
+ *   __cudaLaunchKernel / __cudaLaunchKernel_ptsz     (<<<>>> launches, CUDA 13)
+ * The application must link libcudart dynamically (nvcc -cudart shared);
+ * with the default static cudart, LD_PRELOAD cannot intercept anything.
+ *
+ * Kernel arguments are deep-copied when a launch is queued: the parameter
+ * sizes come from cuKernelGetParamInfo (driver API).  If the sizes cannot be
+ * obtained, the kernel is not held: it is launched (with the rest of its
+ * stream's batch) before the intercepted call returns, while the caller's
+ * argument storage is still valid.
  ********************************************************/
 
 #include <dlfcn.h>
@@ -29,6 +35,8 @@
 #include <sys/syscall.h>
 
 #include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +67,12 @@ typedef cudaError_t (*fn_cudaStreamDestroy_t)(cudaStream_t);
 typedef cudaError_t (*fn_cudaStreamSynchronize_t)(cudaStream_t);
 typedef cudaError_t (*fn_cudaDeviceSynchronize_t)(void);
 typedef cudaError_t (*fn_cudaLaunchKernel_t)(const void*, dim3, dim3, void**, size_t, cudaStream_t);
+typedef cudaError_t (*fn___cudaLaunchKernel_t)(cudaKernel_t, dim3, dim3, void**, size_t, cudaStream_t);
+typedef cudaError_t (*fn_cudaGetKernel_t)(cudaKernel_t*, const void*);
+// Driver API (CUresult is an int-sized enum; CUkernel == cudaKernel_t)
+typedef int (*fn_cuKernelGetParamInfo_t)(cudaKernel_t, size_t, size_t*, size_t*);
+constexpr int CU_SUCCESS             = 0;
+constexpr int CU_ERROR_INVALID_VALUE = 1;   // returned for paramIndex >= param count
 typedef cudaError_t (*fn_cudaEventCreate_t)(cudaEvent_t*);
 typedef cudaError_t (*fn_cudaEventCreateWithFlags_t)(cudaEvent_t*, unsigned int);
 typedef cudaError_t (*fn_cudaEventRecord_t)(cudaEvent_t, cudaStream_t);
@@ -88,6 +102,11 @@ static fn_cudaStreamDestroy_t           real_cudaStreamDestroy;
 static fn_cudaStreamSynchronize_t       real_cudaStreamSynchronize;
 static fn_cudaDeviceSynchronize_t       real_cudaDeviceSynchronize;
 static fn_cudaLaunchKernel_t            real_cudaLaunchKernel;
+static fn_cudaLaunchKernel_t            real_cudaLaunchKernel_ptsz;
+static fn___cudaLaunchKernel_t          real___cudaLaunchKernel;
+static fn___cudaLaunchKernel_t          real___cudaLaunchKernel_ptsz;
+static fn_cudaGetKernel_t               real_cudaGetKernel;
+static fn_cuKernelGetParamInfo_t        drv_cuKernelGetParamInfo;
 static fn_cudaEventCreate_t             real_cudaEventCreate;
 static fn_cudaEventCreateWithFlags_t    real_cudaEventCreateWithFlags;
 static fn_cudaEventRecord_t             real_cudaEventRecord;
@@ -105,19 +124,39 @@ static fn_cudaGetErrorString_t          real_cudaGetErrorString;
 static fn_cudaGetLastError_t            real_cudaGetLastError;
 
 // ── Scheduler connection state ────────────────────────────────────────────────
-static int       g_scheduler_fd = -1;
+// -1 = not connected (kernels pass through unscheduled)
+static std::atomic<int> g_scheduler_fd{-1};
 static uint32_t  g_priority     = 0;
 static pid_t     g_pid          = 0;
 static std::mutex g_sched_mutex;   // protects g_scheduler_fd send/recv sequences
 
 // ── Per-stream batch state ────────────────────────────────────────────────────
+
+// Which real entry point a queued kernel must be launched through.
+// The _ptsz variants differ in how stream 0 is interpreted, so they must
+// not be mixed up.
+enum LaunchKind : uint8_t {
+    LAUNCH_FUNC,           // cudaLaunchKernel(const void* func, ...)
+    LAUNCH_FUNC_PTSZ,      // cudaLaunchKernel_ptsz
+    LAUNCH_HANDLE,         // __cudaLaunchKernel(cudaKernel_t, ...)
+    LAUNCH_HANDLE_PTSZ,    // __cudaLaunchKernel_ptsz
+};
+
 struct QueuedKernel {
-    const void*   func;
+    LaunchKind    kind;
+    const void*   func;       // LAUNCH_FUNC*
+    cudaKernel_t  handle;     // LAUNCH_HANDLE*
     dim3          gridDim;
     dim3          blockDim;
-    void**        args;       // pointer capture only — NOT deep-copied
     size_t        sharedMem;
     cudaStream_t  stream;
+    // Deep copy of the kernel arguments (valid when args_copied).
+    bool                 args_copied;
+    std::vector<uint8_t> arg_data;
+    std::vector<size_t>  arg_offsets;
+    // Caller's args, used only when args_copied is false; such a kernel is
+    // launched before the intercepted call returns.
+    void**               raw_args;
 };
 
 static std::mutex g_batch_mutex;
@@ -125,6 +164,11 @@ static std::unordered_map<cudaStream_t, std::vector<QueuedKernel>> g_kernel_batc
 
 // EWMA of execution time per stream (ns)
 static std::unordered_map<cudaStream_t, uint64_t> g_stream_ewma_ns;
+
+// Parameter sizes per kernel (protected by g_batch_mutex)
+static std::unordered_map<cudaKernel_t, std::vector<size_t>> g_param_sizes;
+// Function pointer → kernel handle (protected by g_batch_mutex)
+static std::unordered_map<const void*, cudaKernel_t> g_func_to_kernel;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -154,30 +198,142 @@ static bool connect_to_scheduler() {
     return true;
 }
 
+// Full-length socket I/O.  MSG_NOSIGNAL: a dead scheduler must not kill the
+// application with SIGPIPE.
+static bool send_all(int fd, const void* buf, size_t len) {
+    const char* p = (const char*)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool recv_all(int fd, void* buf, size_t len) {
+    char* p = (char*)buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+// Called with g_sched_mutex held after a failed exchange: stop scheduling
+// and let kernels run unscheduled from now on.
+static void drop_scheduler_locked() {
+    int fd = g_scheduler_fd.exchange(-1);
+    if (fd >= 0) close(fd);
+    fprintf(stderr, "[cuda_shim] lost connection to cuda_kernel_scheduler; "
+                    "kernels now run without scheduling\n");
+}
+
 static void send_register() {
     CudaRegisterMsg msg;
     msg.type     = CUDA_REQ_REGISTER;
     msg.pid      = g_pid;
     msg.priority = g_priority;
-    if (write(g_scheduler_fd, &msg, sizeof(msg)) < 0)
-        perror("[cuda_shim] send_register write");
+    std::lock_guard<std::mutex> sched_lock(g_sched_mutex);
+    if (!send_all(g_scheduler_fd, &msg, sizeof(msg))) {
+        perror("[cuda_shim] send REGISTER");
+        drop_scheduler_locked();
+        return;
+    }
     LOG_INFO("Registered with scheduler: pid=" << g_pid << " prio=" << g_priority);
 }
 
 static void on_shim_unload() {
-    if (g_scheduler_fd < 0) return;
+    std::lock_guard<std::mutex> sched_lock(g_sched_mutex);
+    int fd = g_scheduler_fd.exchange(-1);
+    if (fd < 0) return;
     CudaUnregisterMsg msg;
     msg.type = CUDA_REQ_UNREGISTER;
     msg.pid  = g_pid;
-    write(g_scheduler_fd, &msg, sizeof(msg));
-    close(g_scheduler_fd);
-    g_scheduler_fd = -1;
+    send_all(fd, &msg, sizeof(msg));
+    close(fd);
     LOG_INFO("Unregistered from scheduler: pid=" << g_pid);
+}
+
+// ── Kernel argument capture ───────────────────────────────────────────────────
+
+// Returns the parameter sizes of a kernel, or nullptr if they are unknown.
+// Caller must hold g_batch_mutex.
+static const std::vector<size_t>* get_param_sizes_locked(cudaKernel_t k) {
+    if (!k || !drv_cuKernelGetParamInfo) return nullptr;
+
+    auto it = g_param_sizes.find(k);
+    if (it != g_param_sizes.end()) return &it->second;
+
+    std::vector<size_t> sizes;
+    for (size_t i = 0;; ++i) {
+        size_t offset = 0, size = 0;
+        int r = drv_cuKernelGetParamInfo(k, i, &offset, &size);
+        if (r == CU_SUCCESS) { sizes.push_back(size); continue; }
+        if (r == CU_ERROR_INVALID_VALUE) break;   // past the last parameter
+        LOG_INFO("cuKernelGetParamInfo failed: " << r);
+        return nullptr;                           // unknown: do not cache
+    }
+    return &g_param_sizes.emplace(k, std::move(sizes)).first->second;
+}
+
+// Kernel handle for a host function pointer, or nullptr.
+// Caller must hold g_batch_mutex.
+static cudaKernel_t kernel_for_func_locked(const void* func) {
+    auto it = g_func_to_kernel.find(func);
+    if (it != g_func_to_kernel.end()) return it->second;
+    cudaKernel_t k = nullptr;
+    if (!real_cudaGetKernel || real_cudaGetKernel(&k, func) != cudaSuccess)
+        return nullptr;   // not cached: may succeed later
+    g_func_to_kernel[func] = k;
+    return k;
+}
+
+// Copies the argument values so the launch can be deferred.
+static bool copy_args(QueuedKernel& qk, const std::vector<size_t>& sizes, void** args) {
+    if (!sizes.empty() && !args) return false;
+    size_t total = 0;
+    qk.arg_offsets.resize(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        total = (total + 15) & ~(size_t)15;   // keep every argument 16-byte aligned
+        qk.arg_offsets[i] = total;
+        total += sizes[i];
+    }
+    qk.arg_data.resize(total);
+    for (size_t i = 0; i < sizes.size(); ++i)
+        memcpy(qk.arg_data.data() + qk.arg_offsets[i], args[i], sizes[i]);
+    return true;
+}
+
+static cudaError_t launch_now(const QueuedKernel& qk, void** args) {
+    switch (qk.kind) {
+    case LAUNCH_FUNC:
+        return real_cudaLaunchKernel(qk.func, qk.gridDim, qk.blockDim, args, qk.sharedMem, qk.stream);
+    case LAUNCH_FUNC_PTSZ:
+        return real_cudaLaunchKernel_ptsz(qk.func, qk.gridDim, qk.blockDim, args, qk.sharedMem, qk.stream);
+    case LAUNCH_HANDLE:
+        return real___cudaLaunchKernel(qk.handle, qk.gridDim, qk.blockDim, args, qk.sharedMem, qk.stream);
+    case LAUNCH_HANDLE_PTSZ:
+        return real___cudaLaunchKernel_ptsz(qk.handle, qk.gridDim, qk.blockDim, args, qk.sharedMem, qk.stream);
+    }
+    return cudaErrorInvalidValue;
+}
+
+static cudaError_t launch_queued(const QueuedKernel& qk) {
+    if (!qk.args_copied) return launch_now(qk, qk.raw_args);
+    std::vector<void*> ptrs(qk.arg_offsets.size());
+    for (size_t i = 0; i < ptrs.size(); ++i)
+        ptrs[i] = (void*)(qk.arg_data.data() + qk.arg_offsets[i]);
+    return launch_now(qk, ptrs.data());
 }
 
 // drain_batch — requests a token from the daemon, launches all queued kernels
 // on the stream, waits for completion, and reports timing.
-// Caller must hold g_batch_mutex or ensure exclusive access to the stream's batch.
+// If the scheduler is unreachable the kernels are still launched (unscheduled):
+// queued work is never dropped.
+// Caller must hold g_batch_mutex.
 static void drain_batch_locked(cudaStream_t stream) {
     auto it = g_kernel_batch.find(stream);
     if (it == g_kernel_batch.end() || it->second.empty()) return;
@@ -190,38 +346,38 @@ static void drain_batch_locked(cudaStream_t stream) {
     if (eit != g_stream_ewma_ns.end()) ewma_ns = eit->second;
 
     // Request execution token
+    bool scheduled = false;
     {
         std::lock_guard<std::mutex> sched_lock(g_sched_mutex);
+        int fd = g_scheduler_fd;
+        if (fd >= 0) {
+            CudaKernelPendingMsg pending;
+            memset(&pending, 0, sizeof(pending));
+            pending.type              = CUDA_REQ_KERNEL_PENDING;
+            pending.pid               = g_pid;
+            pending.kernel_count      = kernel_count;
+            pending.estimated_time_ns = ewma_ns;
 
-        CudaKernelPendingMsg pending;
-        pending.type              = CUDA_REQ_KERNEL_PENDING;
-        pending.pid               = g_pid;
-        pending.kernel_count      = kernel_count;
-        pending.estimated_time_ns = ewma_ns;
+            LOG_INFO("Sent KERNEL_PENDING: count=" << kernel_count << " ewma_ns=" << ewma_ns);
 
-        if (write(g_scheduler_fd, &pending, sizeof(pending)) < 0) {
-            perror("[cuda_shim] send KERNEL_PENDING");
-            batch.clear();
-            return;
+            // Block until daemon grants token
+            CudaGrantMsg grant;
+            if (!send_all(fd, &pending, sizeof(pending)) ||
+                !recv_all(fd, &grant, sizeof(grant))) {
+                drop_scheduler_locked();
+            } else if (!grant.granted) {
+                fprintf(stderr, "[cuda_shim] grant denied (unexpected); launching anyway\n");
+            } else {
+                scheduled = true;
+                LOG_INFO("Received GRANT: time_slot_ns=" << grant.time_slot_ns);
+            }
         }
+    }
 
-        LOG_INFO("Sent KERNEL_PENDING: count=" << kernel_count << " ewma_ns=" << ewma_ns);
-
-        // Block until daemon grants token
-        CudaGrantMsg grant;
-        ssize_t n = read(g_scheduler_fd, &grant, sizeof(grant));
-        if (n < (ssize_t)sizeof(grant)) {
-            fprintf(stderr, "[cuda_shim] short read on grant (n=%zd)\n", n);
-            batch.clear();
-            return;
-        }
-        if (!grant.granted) {
-            fprintf(stderr, "[cuda_shim] grant denied (unexpected)\n");
-            batch.clear();
-            return;
-        }
-
-        LOG_INFO("Received GRANT: time_slot_ns=" << grant.time_slot_ns);
+    if (!scheduled) {
+        for (const QueuedKernel& qk : batch) launch_queued(qk);
+        batch.clear();
+        return;
     }
 
     // Launch all queued kernels and time them with CUDA events
@@ -230,10 +386,7 @@ static void drain_batch_locked(cudaStream_t stream) {
     real_cudaEventCreate(&ev_stop);
     real_cudaEventRecord(ev_start, stream);
 
-    for (const QueuedKernel& qk : batch) {
-        real_cudaLaunchKernel(qk.func, qk.gridDim, qk.blockDim,
-                              qk.args, qk.sharedMem, qk.stream);
-    }
+    for (const QueuedKernel& qk : batch) launch_queued(qk);
 
     real_cudaEventRecord(ev_stop, stream);
     real_cudaStreamSynchronize(stream);
@@ -256,15 +409,18 @@ static void drain_batch_locked(cudaStream_t stream) {
     // Report completion
     {
         std::lock_guard<std::mutex> sched_lock(g_sched_mutex);
+        int fd = g_scheduler_fd;
+        if (fd >= 0) {
+            CudaBatchCompleteMsg complete;
+            memset(&complete, 0, sizeof(complete));
+            complete.type           = CUDA_REQ_BATCH_COMPLETE;
+            complete.pid            = g_pid;
+            complete.actual_time_ns = actual_ns;
+            complete.kernel_count   = kernel_count;
 
-        CudaBatchCompleteMsg complete;
-        complete.type           = CUDA_REQ_BATCH_COMPLETE;
-        complete.pid            = g_pid;
-        complete.actual_time_ns = actual_ns;
-        complete.kernel_count   = kernel_count;
-
-        if (write(g_scheduler_fd, &complete, sizeof(complete)) < 0)
-            perror("[cuda_shim] send BATCH_COMPLETE");
+            if (!send_all(fd, &complete, sizeof(complete)))
+                drop_scheduler_locked();
+        }
     }
 
     LOG_INFO("BATCH_COMPLETE: actual_ns=" << actual_ns << " kernels=" << kernel_count);
@@ -308,6 +464,10 @@ static void on_shim_load() {
     real_cudaStreamSynchronize       = (fn_cudaStreamSynchronize_t)      resolve("cudaStreamSynchronize");
     real_cudaDeviceSynchronize       = (fn_cudaDeviceSynchronize_t)      resolve("cudaDeviceSynchronize");
     real_cudaLaunchKernel            = (fn_cudaLaunchKernel_t)           resolve("cudaLaunchKernel");
+    real_cudaLaunchKernel_ptsz       = (fn_cudaLaunchKernel_t)           resolve("cudaLaunchKernel_ptsz");
+    real___cudaLaunchKernel          = (fn___cudaLaunchKernel_t)         resolve("__cudaLaunchKernel");
+    real___cudaLaunchKernel_ptsz     = (fn___cudaLaunchKernel_t)         resolve("__cudaLaunchKernel_ptsz");
+    real_cudaGetKernel               = (fn_cudaGetKernel_t)              resolve("cudaGetKernel");
     real_cudaEventCreate             = (fn_cudaEventCreate_t)            resolve("cudaEventCreate");
     real_cudaEventCreateWithFlags    = (fn_cudaEventCreateWithFlags_t)   resolve("cudaEventCreateWithFlags");
     real_cudaEventRecord             = (fn_cudaEventRecord_t)            resolve("cudaEventRecord");
@@ -323,6 +483,15 @@ static void on_shim_load() {
     real_cudaMemsetAsync             = (fn_cudaMemsetAsync_t)            resolve("cudaMemsetAsync");
     real_cudaGetErrorString          = (fn_cudaGetErrorString_t)         resolve("cudaGetErrorString");
     real_cudaGetLastError            = (fn_cudaGetLastError_t)           resolve("cudaGetLastError");
+
+    // Driver API, for kernel parameter sizes (argument deep copy)
+    void* drv_handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (drv_handle)
+        drv_cuKernelGetParamInfo =
+            (fn_cuKernelGetParamInfo_t)dlsym(drv_handle, "cuKernelGetParamInfo");
+    if (!drv_cuKernelGetParamInfo)
+        fprintf(stderr, "[cuda_shim] WARNING: cuKernelGetParamInfo unavailable; "
+                        "kernels cannot be batched and are launched immediately.\n");
 
     // Determine process priority
     g_pid = getpid();
@@ -349,44 +518,84 @@ static void on_shim_load() {
 
 // ── Intercepted CUDA functions ────────────────────────────────────────────────
 
-extern "C" {
-
 // ── Kernel launch ─────────────────────────────────────────────────────────────
 
-cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim,
-                              void** args, size_t sharedMem, cudaStream_t stream)
+// Common path for all intercepted launch entry points.
+static cudaError_t enqueue_launch(LaunchKind kind, const void* func, cudaKernel_t handle,
+                                  dim3 gridDim, dim3 blockDim, void** args,
+                                  size_t sharedMem, cudaStream_t stream)
 {
+    QueuedKernel qk;
+    qk.kind        = kind;
+    qk.func        = func;
+    qk.handle      = handle;
+    qk.gridDim     = gridDim;
+    qk.blockDim    = blockDim;
+    qk.sharedMem   = sharedMem;
+    qk.stream      = stream;
+    qk.args_copied = false;
+    qk.raw_args    = args;
+
     if (g_scheduler_fd < 0) {
         // Scheduler not available — pass through directly
-        return real_cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream);
+        return launch_now(qk, args);
     }
 
     std::lock_guard<std::mutex> lock(g_batch_mutex);
 
-    QueuedKernel qk;
-    qk.func      = func;
-    qk.gridDim   = gridDim;
-    qk.blockDim  = blockDim;
-    qk.args      = args;   // pointer capture — see file header note
-    qk.sharedMem = sharedMem;
-    qk.stream    = stream;
+    cudaKernel_t k = (kind == LAUNCH_HANDLE || kind == LAUNCH_HANDLE_PTSZ)
+                         ? handle : kernel_for_func_locked(func);
+    const std::vector<size_t>* sizes = get_param_sizes_locked(k);
+    if (sizes && copy_args(qk, *sizes, args)) {
+        qk.args_copied = true;
+        qk.raw_args    = nullptr;
+    }
+    bool must_launch_now = !qk.args_copied;
 
-    g_kernel_batch[stream].push_back(qk);
-    LOG_INFO("Queued kernel: stream=" << stream
-             << " batch_size=" << g_kernel_batch[stream].size());
+    std::vector<QueuedKernel>& batch = g_kernel_batch[stream];
+    batch.push_back(std::move(qk));
+    LOG_INFO("Queued kernel: stream=" << stream << " batch_size=" << batch.size()
+             << (must_launch_now ? " (args not copied: launching now)" : ""));
 
-    if (g_kernel_batch[stream].size() >= MAX_KERNEL_BATCH_SIZE) {
+    // A kernel whose args were not copied must be launched while the caller's
+    // argument storage is still valid, i.e. before this call returns.
+    if (must_launch_now || batch.size() >= MAX_KERNEL_BATCH_SIZE) {
         drain_batch_locked(stream);
     }
 
     return cudaSuccess;
 }
 
-// Per-thread-stream variant (CUDA 7+) — same implementation
+extern "C" {
+
+cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim,
+                              void** args, size_t sharedMem, cudaStream_t stream)
+{
+    return enqueue_launch(LAUNCH_FUNC, func, nullptr, gridDim, blockDim,
+                          args, sharedMem, stream);
+}
+
+// Per-thread default stream variant
 cudaError_t cudaLaunchKernel_ptsz(const void* func, dim3 gridDim, dim3 blockDim,
                                    void** args, size_t sharedMem, cudaStream_t stream)
 {
-    return cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream);
+    return enqueue_launch(LAUNCH_FUNC_PTSZ, func, nullptr, gridDim, blockDim,
+                          args, sharedMem, stream);
+}
+
+// Entry points used by nvcc-generated <<<>>> launch code (CUDA 13).
+cudaError_t __cudaLaunchKernel(cudaKernel_t kernel, dim3 gridDim, dim3 blockDim,
+                               void** args, size_t sharedMem, cudaStream_t stream)
+{
+    return enqueue_launch(LAUNCH_HANDLE, nullptr, kernel, gridDim, blockDim,
+                          args, sharedMem, stream);
+}
+
+cudaError_t __cudaLaunchKernel_ptsz(cudaKernel_t kernel, dim3 gridDim, dim3 blockDim,
+                                    void** args, size_t sharedMem, cudaStream_t stream)
+{
+    return enqueue_launch(LAUNCH_HANDLE_PTSZ, nullptr, kernel, gridDim, blockDim,
+                          args, sharedMem, stream);
 }
 
 // ── Synchronization (flush triggers) ─────────────────────────────────────────
